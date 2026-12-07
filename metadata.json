@@ -1,0 +1,6 @@
+{
+  "name": "QueueDay",
+  "description": "Automated daily YouTube subscription playlist builder, watched-video mover, and empty playlist cleaner with background task scheduling and OAuth2.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

@@ -1,0 +1,219 @@
+{
+  "entities": {
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "Persisted automation settings, pinned playlists, and notification bell channels for a QueueDay user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128,
+          "description": "Firebase Auth UID of the owning user."
+        },
+        "storageMode": {
+          "type": "string",
+          "enum": ["local", "youtube"],
+          "maxLength": 20
+        },
+        "playlistTemplate": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "dateFormat": {
+          "type": "string",
+          "enum": ["YYYY-MM-DD", "MMM D, YYYY", "YYYY/MM/DD", "DD-MM-YYYY"],
+          "maxLength": 30
+        },
+        "timezone": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "lookbackHours": {
+          "type": "number"
+        },
+        "playlistPrivacy": {
+          "type": "string",
+          "enum": ["private", "unlisted", "public"],
+          "maxLength": 20
+        },
+        "targetWatchedPlaylistId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "targetWatchedPlaylistTitle": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "scheduleEnabled": {
+          "type": "boolean"
+        },
+        "scheduleTime": {
+          "type": "string",
+          "pattern": "^([01]\\d|2[0-3]):([0-5]\\d)$",
+          "maxLength": 10
+        },
+        "autoCheckMidnightPtOnly": {
+          "type": "boolean"
+        },
+        "autoCleanupEmptySource": {
+          "type": "boolean"
+        },
+        "channelFilterMode": {
+          "type": "string",
+          "enum": ["bell_only", "all_except_excluded"],
+          "maxLength": 30
+        },
+        "bellChannelIds": {
+          "type": "array",
+          "description": "List of subscribed channel IDs with notification bell enabled (max 500)."
+        },
+        "bellChannels": {
+          "type": "array",
+          "description": "Channel metadata for notification bell channels (max 500)."
+        },
+        "excludedChannelIds": {
+          "type": "array",
+          "description": "Excluded channel IDs (max 500)."
+        },
+        "pinnedPlaylistIds": {
+          "type": "array",
+          "description": "Ordered list of pinned playlist IDs shown at the top (max 200)."
+        },
+        "lastScheduledRunDate": {
+          "type": "string",
+          "maxLength": 20
+        },
+        "lastYouTubeSyncAt": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "storageMode",
+        "playlistTemplate",
+        "dateFormat",
+        "timezone",
+        "lookbackHours",
+        "playlistPrivacy",
+        "targetWatchedPlaylistId",
+        "targetWatchedPlaylistTitle",
+        "scheduleEnabled",
+        "scheduleTime",
+        "autoCheckMidnightPtOnly",
+        "autoCleanupEmptySource",
+        "channelFilterMode",
+        "bellChannelIds",
+        "bellChannels",
+        "excludedChannelIds",
+        "pinnedPlaylistIds",
+        "lastScheduledRunDate",
+        "lastYouTubeSyncAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PlaylistRecord": {
+      "title": "PlaylistRecord",
+      "description": "A persisted local queue or cached YouTube playlist snapshot belonging to a user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "privacyStatus": {
+          "type": "string",
+          "enum": ["private", "unlisted", "public"],
+          "maxLength": 20
+        },
+        "publishedAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "thumbnailUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "isDailyGenerated": {
+          "type": "boolean"
+        },
+        "storageSource": {
+          "type": "string",
+          "enum": ["local", "youtube"],
+          "maxLength": 20
+        },
+        "itemCount": {
+          "type": "number"
+        },
+        "items": {
+          "type": "array",
+          "description": "Bounded array of playlist video items (max 500)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "id",
+        "title",
+        "description",
+        "privacyStatus",
+        "publishedAt",
+        "thumbnailUrl",
+        "isDailyGenerated",
+        "storageSource",
+        "itemCount",
+        "items",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserSettings"
+      },
+      "description": "User automation settings, pinned playlist IDs, and bell channel preferences."
+    },
+    "/users/{userId}/playlists/{playlistId}": {
+      "schema": {
+        "$ref": "#/entities/PlaylistRecord"
+      },
+      "description": "Local queues and synced YouTube playlist snapshots owned by the user."
+    }
+  }
+}

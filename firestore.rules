@@ -1,0 +1,252 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 4.1: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Phase 3: Reusable hardened primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedEmail() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedEmail() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidStringList(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 128));
+    }
+
+    function isValidMapList(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || arr[0] is map);
+    }
+
+    function isValidUserSettings(data, userId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'storageMode',
+        'playlistTemplate',
+        'dateFormat',
+        'timezone',
+        'lookbackHours',
+        'playlistPrivacy',
+        'targetWatchedPlaylistId',
+        'targetWatchedPlaylistTitle',
+        'scheduleEnabled',
+        'scheduleTime',
+        'autoCheckMidnightPtOnly',
+        'autoCleanupEmptySource',
+        'channelFilterMode',
+        'bellChannelIds',
+        'bellChannels',
+        'excludedChannelIds',
+        'pinnedPlaylistIds',
+        'lastScheduledRunDate',
+        'lastYouTubeSyncAt',
+        'createdAt',
+        'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerId',
+        'storageMode',
+        'playlistTemplate',
+        'dateFormat',
+        'timezone',
+        'lookbackHours',
+        'playlistPrivacy',
+        'targetWatchedPlaylistId',
+        'targetWatchedPlaylistTitle',
+        'scheduleEnabled',
+        'scheduleTime',
+        'autoCheckMidnightPtOnly',
+        'autoCleanupEmptySource',
+        'channelFilterMode',
+        'bellChannelIds',
+        'bellChannels',
+        'excludedChannelIds',
+        'pinnedPlaylistIds',
+        'lastScheduledRunDate',
+        'lastYouTubeSyncAt',
+        'createdAt',
+        'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.ownerId == userId
+      && data.storageMode is string && data.storageMode.size() <= 20 && data.storageMode in ['local', 'youtube']
+      && data.playlistTemplate is string && data.playlistTemplate.size() >= 1 && data.playlistTemplate.size() <= 100
+      && data.dateFormat is string && data.dateFormat.size() <= 30 && data.dateFormat in ['YYYY-MM-DD', 'MMM D, YYYY', 'YYYY/MM/DD', 'DD-MM-YYYY']
+      && data.timezone is string && data.timezone.size() >= 1 && data.timezone.size() <= 64
+      && data.lookbackHours is number && data.lookbackHours >= 1 && data.lookbackHours <= 168
+      && data.playlistPrivacy is string && data.playlistPrivacy.size() <= 20 && data.playlistPrivacy in ['private', 'unlisted', 'public']
+      && data.targetWatchedPlaylistId is string && data.targetWatchedPlaylistId.size() <= 128
+      && data.targetWatchedPlaylistTitle is string && data.targetWatchedPlaylistTitle.size() <= 120
+      && data.scheduleEnabled is bool
+      && data.scheduleTime is string && data.scheduleTime.size() <= 10 && data.scheduleTime.matches('^([01]\\d|2[0-3]):([0-5]\\d)$')
+      && data.autoCheckMidnightPtOnly is bool
+      && data.autoCleanupEmptySource is bool
+      && data.channelFilterMode is string && data.channelFilterMode.size() <= 30 && data.channelFilterMode in ['bell_only', 'all_except_excluded']
+      && isValidStringList(data.bellChannelIds, 500)
+      && isValidMapList(data.bellChannels, 500)
+      && isValidStringList(data.excludedChannelIds, 500)
+      && isValidStringList(data.pinnedPlaylistIds, 200)
+      && data.lastScheduledRunDate is string && data.lastScheduledRunDate.size() <= 20
+      && data.lastYouTubeSyncAt is string && data.lastYouTubeSyncAt.size() <= 40
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidPlaylistRecord(data, userId, playlistId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'id',
+        'title',
+        'description',
+        'privacyStatus',
+        'publishedAt',
+        'thumbnailUrl',
+        'isDailyGenerated',
+        'storageSource',
+        'itemCount',
+        'items',
+        'createdAt',
+        'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerId',
+        'id',
+        'title',
+        'description',
+        'privacyStatus',
+        'publishedAt',
+        'thumbnailUrl',
+        'isDailyGenerated',
+        'storageSource',
+        'itemCount',
+        'items',
+        'createdAt',
+        'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.ownerId == userId
+      && isValidId(data.id)
+      && data.id == playlistId
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+      && data.description is string && data.description.size() <= 600
+      && data.privacyStatus is string && data.privacyStatus.size() <= 20 && data.privacyStatus in ['private', 'unlisted', 'public']
+      && data.publishedAt is string && data.publishedAt.size() <= 64
+      && data.thumbnailUrl is string && data.thumbnailUrl.size() <= 500
+      && data.isDailyGenerated is bool
+      && data.storageSource is string && data.storageSource.size() <= 20 && data.storageSource in ['local', 'youtube']
+      && data.itemCount is number && data.itemCount >= 0 && data.itemCount <= 5000
+      && isValidMapList(data.items, 500)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserSettings(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserSettings(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'storageMode',
+          'playlistTemplate',
+          'dateFormat',
+          'timezone',
+          'lookbackHours',
+          'playlistPrivacy',
+          'targetWatchedPlaylistId',
+          'targetWatchedPlaylistTitle',
+          'scheduleEnabled',
+          'scheduleTime',
+          'autoCheckMidnightPtOnly',
+          'autoCleanupEmptySource',
+          'channelFilterMode',
+          'bellChannelIds',
+          'bellChannels',
+          'excludedChannelIds',
+          'pinnedPlaylistIds',
+          'lastScheduledRunDate',
+          'lastYouTubeSyncAt',
+          'updatedAt'
+        ]);
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+
+      match /playlists/{playlistId} {
+        allow get: if isValidId(userId) && isValidId(playlistId) && isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow list: if isValidId(userId) && isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(playlistId)
+          && isValidPlaylistRecord(incoming(), userId, playlistId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(playlistId)
+          && isValidPlaylistRecord(incoming(), userId, playlistId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'description',
+            'privacyStatus',
+            'publishedAt',
+            'thumbnailUrl',
+            'isDailyGenerated',
+            'storageSource',
+            'itemCount',
+            'items',
+            'updatedAt'
+          ])
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(playlistId)
+          && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}
