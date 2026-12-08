@@ -14,6 +14,7 @@ import {
 } from 'firebase/firestore';
 import type {
   AutomationConfig,
+  BellChannelFolder,
   ChannelFilterMode,
   DateFormatOption,
   PersistedPlaylistSnapshot,
@@ -215,9 +216,54 @@ function buildConfigFields(config: AutomationConfig, lastYouTubeSyncAt: string |
   };
 }
 
+export async function loadBellFoldersFromFirestore(
+  uid: string
+): Promise<BellChannelFolder[]> {
+  if (!auth.currentUser || auth.currentUser.uid !== uid || !VALID_ID_REGEX.test(uid)) {
+    return [];
+  }
+
+  const foldersPath = `users/${uid}/bellFolders`;
+  let folderDocs;
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'bellFolders'),
+      where('ownerId', '==', uid),
+      limit(100)
+    );
+    folderDocs = await getDocs(q);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, foldersPath);
+  }
+
+  const folders: BellChannelFolder[] = folderDocs.docs.map((d) => {
+    const data = d.data() as Record<string, unknown>;
+    const rawUpdated = data.updatedAt as { toDate?: () => Date } | string | undefined;
+    let updatedAt = new Date().toISOString();
+    if (rawUpdated && typeof rawUpdated === 'object' && typeof rawUpdated.toDate === 'function') {
+      updatedAt = rawUpdated.toDate().toISOString();
+    } else if (typeof rawUpdated === 'string' && rawUpdated) {
+      updatedAt = rawUpdated;
+    }
+
+    return {
+      id: String(data.id || d.id),
+      name: String(data.name || 'Untitled Folder'),
+      channels: sanitizeChannels(
+        Array.isArray(data.channels) ? (data.channels as YouTubeSubscriptionChannel[]) : []
+      ),
+      updatedAt,
+    };
+  });
+
+  folders.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true }));
+  return folders;
+}
+
 export async function loadUserStateFromFirestore(uid: string): Promise<{
   config: AutomationConfig;
   playlists: PersistedPlaylistSnapshot[];
+  bellFolders: BellChannelFolder[];
   lastYouTubeSyncAt: string | null;
 } | null> {
   if (!auth.currentUser || auth.currentUser.uid !== uid || !VALID_ID_REGEX.test(uid)) {
@@ -325,12 +371,120 @@ export async function loadUserStateFromFirestore(uid: string): Promise<{
     };
   });
 
+  const bellFolders = await loadBellFoldersFromFirestore(uid);
+
   const lastYouTubeSyncAt =
     typeof raw.lastYouTubeSyncAt === 'string' && raw.lastYouTubeSyncAt
       ? raw.lastYouTubeSyncAt
       : null;
 
-  return { config, playlists, lastYouTubeSyncAt };
+  return { config, playlists, bellFolders, lastYouTubeSyncAt };
+}
+
+export async function saveBellFolderToFirestore(
+  uid: string,
+  folder: { id: string; name: string; channels: YouTubeSubscriptionChannel[] },
+  fallbackConfig?: AutomationConfig
+): Promise<BellChannelFolder | null> {
+  if (
+    !auth.currentUser ||
+    auth.currentUser.uid !== uid ||
+    !auth.currentUser.emailVerified ||
+    !VALID_ID_REGEX.test(uid) ||
+    !VALID_ID_REGEX.test(folder.id)
+  ) {
+    return null;
+  }
+
+  const userDocRef = doc(db, 'users', uid);
+  const userPath = `users/${uid}`;
+  let userExists = false;
+  try {
+    const existingUser = await getDoc(userDocRef);
+    userExists = existingUser.exists();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, userPath);
+  }
+
+  if (!userExists && fallbackConfig) {
+    try {
+      await setDoc(userDocRef, {
+        ownerId: uid,
+        ...buildConfigFields(fallbackConfig, null),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, userPath);
+    }
+  }
+
+  const cleanName = folder.name.trim().slice(0, 100) || 'Untitled Folder';
+  const cleanChannels = sanitizeChannels(folder.channels || []);
+  const folderPath = `users/${uid}/bellFolders/${folder.id}`;
+  const folderRef = doc(db, 'users', uid, 'bellFolders', folder.id);
+
+  let exists = false;
+  try {
+    const snap = await getDoc(folderRef);
+    exists = snap.exists();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, folderPath);
+  }
+
+  if (exists) {
+    try {
+      await updateDoc(folderRef, {
+        name: cleanName,
+        channels: cleanChannels,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, folderPath);
+    }
+  } else {
+    try {
+      await setDoc(folderRef, {
+        ownerId: uid,
+        id: folder.id,
+        name: cleanName,
+        channels: cleanChannels,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, folderPath);
+    }
+  }
+
+  return {
+    id: folder.id,
+    name: cleanName,
+    channels: cleanChannels,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export async function deleteBellFolderFromFirestore(
+  uid: string,
+  folderId: string
+): Promise<void> {
+  if (
+    !auth.currentUser ||
+    auth.currentUser.uid !== uid ||
+    !auth.currentUser.emailVerified ||
+    !VALID_ID_REGEX.test(uid) ||
+    !VALID_ID_REGEX.test(folderId)
+  ) {
+    return;
+  }
+
+  const folderPath = `users/${uid}/bellFolders/${folderId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'bellFolders', folderId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, folderPath);
+  }
 }
 
 export async function saveFullStateToFirestore(

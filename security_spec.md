@@ -1,8 +1,8 @@
 # QueueDay Firestore Security Specification (Phase 0)
 
 ## 1. Data Invariants
-1. Every document under `/users/{userId}` and `/users/{userId}/playlists/{playlistId}` belongs strictly to a single authenticated, email-verified user (`request.auth.uid == userId` and `request.auth.token.email_verified == true`).
-2. Every playlist document under `/users/{userId}/playlists/{playlistId}` requires the parent `/users/{userId}` document to exist (Master Gate), must have `ownerId == request.auth.uid`, and `id == playlistId`.
+1. Every document under `/users/{userId}`, `/users/{userId}/playlists/{playlistId}`, and `/users/{userId}/bellFolders/{folderId}` belongs strictly to a single authenticated, email-verified user (`request.auth.uid == userId` and `request.auth.token.email_verified == true`).
+2. Every subcollection document under `/users/{userId}/playlists/{playlistId}` and `/users/{userId}/bellFolders/{folderId}` requires the parent `/users/{userId}` document to exist (Master Gate), must have `ownerId == request.auth.uid`, and `id` matching its document ID.
 3. `ownerId` and `createdAt` are immutable after creation; `createdAt == request.time` on create and `updatedAt == request.time` on create and update.
 4. No PII (`email`, `phone`, `address`) is stored in Firestore documents.
 5. All string fields enforce explicit `.size()` bounds and enum/regex checks matching `firebase-blueprint.json`; all arrays enforce `.size() <= MAX` bounds and first-element type validation when non-empty.

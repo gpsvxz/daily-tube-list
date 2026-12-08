@@ -170,6 +170,32 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
+    function isValidBellFolderRecord(data, userId, folderId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'id',
+        'name',
+        'channels',
+        'createdAt',
+        'updatedAt'
+      ]) && data.keys().hasOnly([
+        'ownerId',
+        'id',
+        'name',
+        'channels',
+        'createdAt',
+        'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.ownerId == userId
+      && isValidId(data.id)
+      && data.id == folderId
+      && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+      && isValidMapList(data.channels, 500)
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
     match /users/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
       allow list: if false;
@@ -215,7 +241,7 @@ service cloud.firestore {
 
       match /playlists/{playlistId} {
         allow get: if isValidId(userId) && isValidId(playlistId) && isOwner(userId)
-          && resource.data.ownerId == request.auth.uid;
+          && (resource == null || resource.data.ownerId == request.auth.uid);
 
         allow list: if isValidId(userId) && isOwner(userId)
           && resource.data.ownerId == request.auth.uid;
@@ -253,6 +279,42 @@ service cloud.firestore {
         allow delete: if isVerifiedOwner(userId)
           && isValidId(userId)
           && isValidId(playlistId)
+          && existing().ownerId == request.auth.uid;
+      }
+
+      match /bellFolders/{folderId} {
+        allow get: if isValidId(userId) && isValidId(folderId) && isOwner(userId)
+          && (resource == null || resource.data.ownerId == request.auth.uid);
+
+        allow list: if isValidId(userId) && isOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(folderId)
+          && isValidBellFolderRecord(incoming(), userId, folderId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(folderId)
+          && isValidBellFolderRecord(incoming(), userId, folderId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name',
+            'channels',
+            'updatedAt'
+          ])
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(folderId)
           && existing().ownerId == request.auth.uid;
       }
     }

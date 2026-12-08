@@ -210,6 +210,48 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "BellFolderRecord": {
+      "title": "BellFolderRecord",
+      "description": "A named folder of Notification Bell channels stored in Firebase so users can load channel sets on demand.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "maxLength": 128
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "channels": {
+          "type": "array",
+          "description": "Bounded array of YouTubeSubscriptionChannel entries in this folder (max 500)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "id",
+        "name",
+        "channels",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -224,6 +266,12 @@
         "$ref": "#/entities/PlaylistRecord"
       },
       "description": "Local queues and synced YouTube playlist snapshots owned by the user."
+    },
+    "/users/{userId}/bellFolders/{folderId}": {
+      "schema": {
+        "$ref": "#/entities/BellFolderRecord"
+      },
+      "description": "Named folders of Notification Bell channels saved by the user for on-demand loading."
     }
   }
 }

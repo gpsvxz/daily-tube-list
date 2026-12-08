@@ -97,6 +97,13 @@ export interface YouTubeSubscriptionChannel {
   thumbnailUrl: string;
 }
 
+export interface BellChannelFolder {
+  id: string;
+  name: string;
+  channels: YouTubeSubscriptionChannel[];
+  updatedAt: string;
+}
+
 export type JobType =
   | 'daily_sync'
   | 'sync_days'

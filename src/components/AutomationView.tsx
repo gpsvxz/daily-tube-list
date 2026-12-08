@@ -6,13 +6,20 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Database,
   FileSpreadsheet,
+  Folder,
+  FolderPlus,
   HardDrive,
   Link2,
   Loader2,
+  Pencil,
+  Plus,
   RefreshCw,
   Save,
   Search,
+  Trash2,
+  X,
   Youtube,
 } from 'lucide-react';
 import {
@@ -27,6 +34,7 @@ import {
 } from '../lib/apiCost';
 import type {
   AutomationConfig,
+  BellChannelFolder,
   ChannelFilterMode,
   DateFormatOption,
   PlaylistPrivacy,
@@ -41,12 +49,25 @@ interface AutomationViewProps {
   quotaUsage: QuotaUsageSummary | null;
   previewPlaylistName: string;
   playlists: YouTubePlaylistSummary[];
+  bellFolders: BellChannelFolder[];
+  isSyncingBellFirebase?: boolean;
   onConfirmApiCost: (estimate: ApiCostEstimate) => Promise<boolean>;
   onConfigSaved: (
     config: AutomationConfig,
     previewName: string,
     quotaUsage?: QuotaUsageSummary
   ) => void;
+  onSaveBellFolder: (
+    name: string,
+    channels: YouTubeSubscriptionChannel[],
+    existingId?: string
+  ) => Promise<BellChannelFolder | null>;
+  onDeleteBellFolder: (folderId: string) => Promise<void>;
+  onActivateBellChannels: (
+    channels: YouTubeSubscriptionChannel[],
+    options?: { merge?: boolean; folderName?: string; folderNames?: string[] }
+  ) => Promise<AutomationConfig | null>;
+  onReloadBellFromFirebase: () => Promise<void>;
   onNotify: (message: unknown, type: 'success' | 'error') => void;
 }
 
@@ -77,8 +98,14 @@ export function AutomationView({
   quotaUsage,
   previewPlaylistName,
   playlists,
+  bellFolders,
+  isSyncingBellFirebase = false,
   onConfirmApiCost,
   onConfigSaved,
+  onSaveBellFolder,
+  onDeleteBellFolder,
+  onActivateBellChannels,
+  onReloadBellFromFirebase,
   onNotify,
 }: AutomationViewProps) {
   const [draft, setDraft] = useState<AutomationConfig>(config);
@@ -93,6 +120,12 @@ export function AutomationView({
   const [handleInput, setHandleInput] = useState('');
   const [resolvingHandles, setResolvingHandles] = useState(false);
   const [importingCsv, setImportingCsv] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [folderBusyId, setFolderBusyId] = useState<string | null>(null);
+  const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
+  const [renameFolderInput, setRenameFolderInput] = useState('');
+  const [selectedFolderIds, setSelectedFolderIds] = useState<string[]>([]);
+  const [expandedFolderId, setExpandedFolderId] = useState<string | null>(null);
   const [showQuotaGuide, setShowQuotaGuide] = useState(false);
   const [countdownText, setCountdownText] = useState('');
   const csvInputRef = useRef<HTMLInputElement | null>(null);
@@ -145,11 +178,36 @@ export function AutomationView({
     for (const ch of draft.bellChannels || []) {
       map.set(ch.channelId, ch);
     }
+    for (const folder of bellFolders) {
+      for (const ch of folder.channels) {
+        if (!map.has(ch.channelId)) {
+          map.set(ch.channelId, ch);
+        }
+      }
+    }
     for (const ch of subscriptions) {
       map.set(ch.channelId, ch);
     }
     return [...map.values()];
-  }, [draft.bellChannels, subscriptions]);
+  }, [draft.bellChannels, bellFolders, subscriptions]);
+
+  const channelFolderNames = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const folder of bellFolders) {
+      for (const ch of folder.channels) {
+        const list = map.get(ch.channelId) || [];
+        list.push(folder.name);
+        map.set(ch.channelId, list);
+      }
+    }
+    return map;
+  }, [bellFolders]);
+
+  useEffect(() => {
+    const validIds = new Set(bellFolders.map((f) => f.id));
+    setSelectedFolderIds((prev) => prev.filter((id) => validIds.has(id)));
+    setExpandedFolderId((prev) => (prev && validIds.has(prev) ? prev : null));
+  }, [bellFolders]);
 
   const loadSubscriptions = async (refresh = false) => {
     const confirmed = await onConfirmApiCost(estimateFetchSubscriptionsCost());
@@ -301,6 +359,150 @@ export function AutomationView({
       onNotify(err, 'error');
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const getDraftSelectedChannels = (): YouTubeSubscriptionChannel[] => {
+    const dirMap = new Map(mergedChannelDirectory.map((c) => [c.channelId, c]));
+    return draft.bellChannelIds.map(
+      (id) =>
+        dirMap.get(id) || {
+          channelId: id,
+          title: id,
+          description: '',
+          thumbnailUrl: '',
+        }
+    );
+  };
+
+  const handleSaveActiveBellToFirebase = async () => {
+    setFolderBusyId('__active__');
+    try {
+      const channelsToSave = getDraftSelectedChannels();
+      const updated = await onActivateBellChannels(channelsToSave, { merge: false });
+      if (updated) {
+        setDraft(updated);
+      }
+    } finally {
+      setFolderBusyId(null);
+    }
+  };
+
+  const handleCreateBellFolder = async () => {
+    const cleanName = newFolderName.trim();
+    if (!cleanName) return;
+    const channels = getDraftSelectedChannels();
+    setFolderBusyId('__create__');
+    try {
+      const created = await onSaveBellFolder(cleanName, channels);
+      if (created) {
+        setNewFolderName('');
+      }
+    } finally {
+      setFolderBusyId(null);
+    }
+  };
+
+  const handleLoadFolder = async (folder: BellChannelFolder, merge: boolean) => {
+    setFolderBusyId(folder.id);
+    try {
+      const updated = await onActivateBellChannels(folder.channels, {
+        merge,
+        folderName: folder.name,
+      });
+      if (updated) {
+        setDraft(updated);
+      }
+    } finally {
+      setFolderBusyId(null);
+    }
+  };
+
+  const toggleFolderSelection = (folderId: string) => {
+    setSelectedFolderIds((prev) =>
+      prev.includes(folderId) ? prev.filter((id) => id !== folderId) : [...prev, folderId]
+    );
+  };
+
+  const handleLoadSelectedFolders = async (merge: boolean) => {
+    const chosen = bellFolders.filter((f) => selectedFolderIds.includes(f.id));
+    if (chosen.length === 0) return;
+    setFolderBusyId('__batch__');
+    try {
+      const combined = chosen.flatMap((f) => f.channels);
+      const updated = await onActivateBellChannels(combined, {
+        merge,
+        folderNames: chosen.map((f) => f.name),
+      });
+      if (updated) {
+        setDraft(updated);
+      }
+    } finally {
+      setFolderBusyId(null);
+    }
+  };
+
+  const handleAddCheckedToFolder = async (folder: BellChannelFolder) => {
+    const checked = getDraftSelectedChannels();
+    if (checked.length === 0) {
+      onNotify('Check at least 1 channel below first to add it to this folder.', 'error');
+      return;
+    }
+    const mergedMap = new Map<string, YouTubeSubscriptionChannel>();
+    for (const ch of folder.channels) mergedMap.set(ch.channelId, ch);
+    for (const ch of checked) mergedMap.set(ch.channelId, ch);
+    setFolderBusyId(folder.id);
+    try {
+      await onSaveBellFolder(folder.name, [...mergedMap.values()].slice(0, 500), folder.id);
+    } finally {
+      setFolderBusyId(null);
+    }
+  };
+
+  const handleRemoveChannelFromFolder = async (
+    folder: BellChannelFolder,
+    channelId: string
+  ) => {
+    const nextChannels = folder.channels.filter((c) => c.channelId !== channelId);
+    setFolderBusyId(folder.id);
+    try {
+      await onSaveBellFolder(folder.name, nextChannels, folder.id);
+    } finally {
+      setFolderBusyId(null);
+    }
+  };
+
+  const handleUpdateFolderWithDraft = async (folder: BellChannelFolder) => {
+    const channels = getDraftSelectedChannels();
+    setFolderBusyId(folder.id);
+    try {
+      await onSaveBellFolder(folder.name, channels, folder.id);
+    } finally {
+      setFolderBusyId(null);
+    }
+  };
+
+  const handleConfirmRenameFolder = async (folder: BellChannelFolder) => {
+    const clean = renameFolderInput.trim();
+    if (!clean) {
+      setRenamingFolderId(null);
+      return;
+    }
+    setFolderBusyId(folder.id);
+    try {
+      await onSaveBellFolder(clean, folder.channels, folder.id);
+      setRenamingFolderId(null);
+    } finally {
+      setFolderBusyId(null);
+    }
+  };
+
+  const handleDeleteFolder = async (folder: BellChannelFolder) => {
+    setFolderBusyId(folder.id);
+    try {
+      await onDeleteBellFolder(folder.id);
+    } finally {
+      setFolderBusyId(null);
     }
   };
 
@@ -864,6 +1066,343 @@ export function AutomationView({
           </button>
         </div>
 
+        {/* Notification Bell Folders (Saved in Firebase) */}
+        <div className="mt-5 rounded-xl border border-slate-200 bg-slate-50/80 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <Folder className="h-4 w-4 text-emerald-600" />
+              <div>
+                <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-800">
+                  Bell Folders in Firebase ({bellFolders.length})
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  Save channel groups to Firebase Firestore and load or merge them whenever needed (0 API units).
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void onReloadBellFromFirebase()}
+                disabled={isSyncingBellFirebase || folderBusyId !== null}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                title="Reload active bell channels and folders from Firebase Firestore"
+              >
+                {isSyncingBellFirebase ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-600" />
+                ) : (
+                  <Database className="h-3.5 w-3.5 text-emerald-600" />
+                )}
+                Load Bell from Firebase
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleSaveActiveBellToFirebase()}
+                disabled={isSyncingBellFirebase || folderBusyId !== null}
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+                title="Persist currently checked bell channels directly to Firebase Firestore"
+              >
+                {folderBusyId === '__active__' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Save className="h-3.5 w-3.5" />
+                )}
+                Save Active ({draft.bellChannelIds.length}) to Firebase
+              </button>
+            </div>
+          </div>
+
+          {/* Create a new Firebase folder (can include checked channels or start empty) */}
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <input
+              type="text"
+              value={newFolderName}
+              onChange={(e) => setNewFolderName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void handleCreateBellFolder();
+                }
+              }}
+              placeholder="New folder name (e.g. Tech & AI, Gaming, Podcasts)..."
+              maxLength={100}
+              className="h-9 min-w-[220px] flex-1 rounded-lg border border-slate-300 bg-white px-3 text-xs text-slate-900 focus:border-red-600 focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={() => void handleCreateBellFolder()}
+              disabled={!newFolderName.trim() || folderBusyId !== null}
+              className="inline-flex h-9 items-center gap-1.5 whitespace-nowrap shrink-0 rounded-lg bg-slate-900 px-3.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
+            >
+              {folderBusyId === '__create__' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <FolderPlus className="h-3.5 w-3.5" />
+              )}
+              {draft.bellChannelIds.length > 0
+                ? `Create Folder (${draft.bellChannelIds.length} ch)`
+                : 'Create Empty Folder'}
+            </button>
+          </div>
+
+          {bellFolders.length > 0 ? (
+            <>
+              {/* Multi-folder batch toolbar */}
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-semibold text-slate-700">
+                    Multi-Folder Selection ({selectedFolderIds.length}/{bellFolders.length}):
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedFolderIds(bellFolders.map((f) => f.id))}
+                    className="font-medium text-slate-600 underline hover:text-slate-900"
+                  >
+                    Select All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedFolderIds([])}
+                    disabled={selectedFolderIds.length === 0}
+                    className="font-medium text-slate-600 underline hover:text-slate-900 disabled:opacity-40"
+                  >
+                    Clear
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleLoadSelectedFolders(false)}
+                    disabled={selectedFolderIds.length === 0 || folderBusyId !== null}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-md bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
+                    title="Replace active bell channels with all channels from the checked folders"
+                  >
+                    {folderBusyId === '__batch__' && <Loader2 className="h-3 w-3 animate-spin" />}
+                    Load Selected ({selectedFolderIds.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleLoadSelectedFolders(true)}
+                    disabled={selectedFolderIds.length === 0 || folderBusyId !== null}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-md border border-slate-300 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                    title="Merge checked folders into your currently active bell channels"
+                  >
+                    + Merge Selected ({selectedFolderIds.length})
+                  </button>
+                </div>
+              </div>
+
+              <div className="mt-3 grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                {bellFolders.map((folder) => {
+                  const isBusy = folderBusyId === folder.id || folderBusyId === '__batch__';
+                  const isRenaming = renamingFolderId === folder.id;
+                  const isFolderChecked = selectedFolderIds.includes(folder.id);
+                  const isExpanded = expandedFolderId === folder.id;
+
+                  return (
+                    <div
+                      key={folder.id}
+                      className={`flex flex-col justify-between gap-2.5 rounded-lg border p-3 transition-colors ${
+                        isFolderChecked
+                          ? 'border-red-300 bg-red-50/20'
+                          : 'border-slate-200 bg-white'
+                      }`}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1">
+                          {isRenaming ? (
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={renameFolderInput}
+                                onChange={(e) => setRenameFolderInput(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    void handleConfirmRenameFolder(folder);
+                                  } else if (e.key === 'Escape') {
+                                    setRenamingFolderId(null);
+                                  }
+                                }}
+                                maxLength={100}
+                                autoFocus
+                                className="h-7 min-w-0 flex-1 rounded border border-slate-300 px-2 text-xs font-semibold text-slate-900 focus:border-red-600 focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => void handleConfirmRenameFolder(folder)}
+                                className="h-7 rounded bg-slate-900 px-2 text-[11px] font-semibold text-white hover:bg-slate-800"
+                              >
+                                Save
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setRenamingFolderId(null)}
+                                className="h-7 rounded border border-slate-200 px-2 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="checkbox"
+                                checked={isFolderChecked}
+                                onChange={() => toggleFolderSelection(folder.id)}
+                                aria-label={`Select folder ${folder.name}`}
+                                className="h-4 w-4 shrink-0 cursor-pointer rounded border-slate-300 text-red-600 focus:ring-red-600"
+                              />
+                              <Folder className="h-4 w-4 shrink-0 text-amber-500" />
+                              <span className="truncate text-sm font-semibold text-slate-900">
+                                {folder.name}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedFolderId((prev) =>
+                                    prev === folder.id ? null : folder.id
+                                  )
+                                }
+                                className="inline-flex shrink-0 items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] font-medium text-slate-700 tabular-nums hover:bg-slate-200"
+                                title="View or remove channels in this folder"
+                              >
+                                {folder.channels.length} ch
+                                {isExpanded ? (
+                                  <ChevronDown className="h-3 w-3" />
+                                ) : (
+                                  <ChevronRight className="h-3 w-3" />
+                                )}
+                              </button>
+                            </div>
+                          )}
+                          <p className="mt-1 truncate pl-6 text-[11px] text-slate-500">
+                            {folder.channels.length > 0
+                              ? folder.channels
+                                  .slice(0, 4)
+                                  .map((c) => c.title)
+                                  .join(', ') +
+                                (folder.channels.length > 4
+                                  ? ` +${folder.channels.length - 4} more`
+                                  : '')
+                              : 'Empty folder — check channels below and click + Add Checked'}
+                          </p>
+                        </div>
+
+                        {!isRenaming && (
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRenamingFolderId(folder.id);
+                                setRenameFolderInput(folder.name);
+                              }}
+                              disabled={isBusy}
+                              title="Rename folder"
+                              className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteFolder(folder)}
+                              disabled={isBusy}
+                              title="Delete folder from Firebase"
+                              className="rounded p-1 text-slate-400 hover:bg-red-50 hover:text-red-600"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {isExpanded && (
+                        <div className="rounded-md border border-slate-200 bg-slate-50 p-2">
+                          {folder.channels.length === 0 ? (
+                            <p className="text-[11px] text-slate-500">
+                              No channels in this folder yet.
+                            </p>
+                          ) : (
+                            <div className="flex max-h-32 flex-wrap gap-1.5 overflow-y-auto">
+                              {folder.channels.map((ch) => (
+                                <span
+                                  key={ch.channelId}
+                                  className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700"
+                                >
+                                  <span className="max-w-[160px] truncate">{ch.title}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      void handleRemoveChannelFromFolder(folder, ch.channelId)
+                                    }
+                                    disabled={isBusy}
+                                    title={`Remove ${ch.title} from ${folder.name}`}
+                                    className="rounded text-slate-400 hover:text-red-600 disabled:opacity-40"
+                                  >
+                                    <X className="h-3 w-3" />
+                                  </button>
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-100 pt-2">
+                        <button
+                          type="button"
+                          onClick={() => void handleLoadFolder(folder, false)}
+                          disabled={isBusy}
+                          className="inline-flex h-7 items-center gap-1 rounded bg-slate-900 px-2.5 text-[11px] font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                          title="Replace active bell channels with this folder and save"
+                        >
+                          {isBusy && <Loader2 className="h-3 w-3 animate-spin" />}
+                          Load
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleLoadFolder(folder, true)}
+                          disabled={isBusy}
+                          className="inline-flex h-7 items-center gap-1 rounded border border-slate-300 bg-white px-2.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                          title="Add this folder's channels to your currently active bell channels"
+                        >
+                          + Merge
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleAddCheckedToFolder(folder)}
+                          disabled={isBusy || draft.bellChannelIds.length === 0}
+                          className="inline-flex h-7 items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2.5 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 disabled:opacity-40"
+                          title="Append currently checked channels into this folder without removing existing ones"
+                        >
+                          <Plus className="h-3 w-3" />
+                          Add Checked
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleUpdateFolderWithDraft(folder)}
+                          disabled={isBusy}
+                          className="inline-flex h-7 items-center gap-1 rounded border border-slate-200 bg-slate-50 px-2.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-40"
+                          title="Replace this folder's channels in Firebase with your currently checked channels"
+                        >
+                          Overwrite
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          ) : (
+            <p className="mt-2.5 text-xs text-slate-500">
+              No bell folders saved in Firebase yet. Create multiple folders (e.g. Tech, Gaming,
+              News) and load or combine them anytime.
+            </p>
+          )}
+        </div>
+
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-4 py-3">
           <div className="flex flex-wrap items-center gap-3">
             <span className="text-xs font-semibold text-slate-700">Channel Selection Mode:</span>
@@ -947,6 +1486,7 @@ export function AutomationView({
                   draft.channelFilterMode === 'bell_only'
                     ? draft.bellChannelIds.includes(sub.channelId)
                     : !draft.excludedChannelIds.includes(sub.channelId);
+                const folderTags = channelFolderNames.get(sub.channelId) || [];
 
                 return (
                   <button
@@ -971,8 +1511,27 @@ export function AutomationView({
                         {sub.title.slice(0, 1).toUpperCase()}
                       </div>
                     )}
-                    <span className="min-w-0 flex-1 truncate text-sm font-medium text-slate-900">
-                      {sub.title}
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm font-medium text-slate-900">
+                        {sub.title}
+                      </span>
+                      {folderTags.length > 0 && (
+                        <span className="mt-0.5 flex flex-wrap gap-1">
+                          {folderTags.slice(0, 2).map((fname) => (
+                            <span
+                              key={fname}
+                              className="inline-block max-w-[110px] truncate rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800"
+                            >
+                              {fname}
+                            </span>
+                          ))}
+                          {folderTags.length > 2 && (
+                            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                              +{folderTags.length - 2}
+                            </span>
+                          )}
+                        </span>
+                      )}
                     </span>
                     <span
                       className={`flex h-5 w-5 shrink-0 items-center justify-center rounded border ${

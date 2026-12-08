@@ -12,6 +12,7 @@ import {
   ExternalLink,
   Film,
   Filter,
+  Folder,
   HardDrive,
   Loader2,
   Search,
@@ -33,6 +34,7 @@ import type {
   BellBackfillApplyResult,
   BellBackfillCheckPayload,
   BellBackfillFilters,
+  BellChannelFolder,
   QuotaUsageSummary,
   StorageMode,
   YouTubePlaylistSummary,
@@ -43,11 +45,14 @@ interface BellBackfillModalProps {
   playlists: YouTubePlaylistSummary[];
   initialPlaylistId: string;
   config: AutomationConfig | null;
+  bellFolders?: BellChannelFolder[];
   quotaUsage: QuotaUsageSummary | null;
   onClose: () => void;
   onGoToAutomation: () => void;
   onQuotaUpdated: (quota: QuotaUsageSummary) => void;
   onUpdateConfig: (patch: Partial<AutomationConfig>) => Promise<void>;
+  onLoadBellFolder?: (folder: BellChannelFolder, merge?: boolean) => Promise<void>;
+  onLoadBellFolders?: (folders: BellChannelFolder[], merge?: boolean) => Promise<void>;
   onConfirmApiCost: (estimate: ApiCostEstimate) => Promise<boolean>;
   onCompleted: (result: BellBackfillApplyResult) => Promise<void>;
   onError: (err: unknown) => void;
@@ -73,17 +78,22 @@ export function BellBackfillModal({
   playlists,
   initialPlaylistId,
   config,
+  bellFolders = [],
   quotaUsage,
   onClose,
   onGoToAutomation,
   onQuotaUpdated,
   onUpdateConfig,
+  onLoadBellFolder,
+  onLoadBellFolders,
   onConfirmApiCost,
   onCompleted,
   onError,
 }: BellBackfillModalProps) {
   const [targetPlaylistId, setTargetPlaylistId] = useState(initialPlaylistId);
   const [daysInput, setDaysInput] = useState('7');
+  const [selectedFolderIds, setSelectedFolderIds] = useState<string[]>([]);
+  const [isLoadingFolder, setIsLoadingFolder] = useState(false);
   const [isChecking, setIsChecking] = useState(false);
   const [isApplying, setIsApplying] = useState(false);
   const [isSavingAction, setIsSavingAction] = useState(false);
@@ -120,7 +130,13 @@ export function BellBackfillModal({
       }
       return playlists[0]?.id || '';
     });
-  }, [isOpen, initialPlaylistId, playlists]);
+    setSelectedFolderIds((prev) => {
+      const validIds = new Set(bellFolders.map((f) => f.id));
+      const kept = prev.filter((id) => validIds.has(id));
+      if (kept.length > 0) return kept;
+      return bellFolders[0]?.id ? [bellFolders[0].id] : [];
+    });
+  }, [isOpen, initialPlaylistId, playlists, bellFolders]);
 
   const parsedDays = useMemo(() => {
     const num = Number(daysInput);
@@ -475,7 +491,9 @@ export function BellBackfillModal({
               <div className="flex items-center gap-2">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" />
                 <span>
-                  Your Notification Bell list is empty. Add your bell channels in Automation first.
+                  {bellFolders.length > 0
+                    ? 'No active bell channels loaded. Pick a saved folder below or open Automation.'
+                    : 'Your Notification Bell list is empty. Add your bell channels in Automation first.'}
                 </span>
               </div>
               <button
@@ -488,6 +506,125 @@ export function BellBackfillModal({
               >
                 Open Automation
               </button>
+            </div>
+          )}
+
+          {bellFolders.length > 0 && (onLoadBellFolders || onLoadBellFolder) && (
+            <div className="space-y-2.5 rounded-lg border border-slate-200 bg-white px-3.5 py-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
+                    <Folder className="h-3.5 w-3.5 text-amber-500" />
+                    Bell Folders in Firebase ({selectedFolderIds.length}/{bellFolders.length} selected):
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedFolderIds(bellFolders.map((f) => f.id))}
+                    className="font-medium text-slate-600 underline hover:text-slate-900"
+                  >
+                    Select All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedFolderIds([])}
+                    disabled={selectedFolderIds.length === 0}
+                    className="font-medium text-slate-600 underline hover:text-slate-900 disabled:opacity-40"
+                  >
+                    Clear
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={
+                      selectedFolderIds.length === 0 || isLoadingFolder || isChecking || isApplying
+                    }
+                    onClick={async () => {
+                      const chosen = bellFolders.filter((f) => selectedFolderIds.includes(f.id));
+                      if (chosen.length === 0) return;
+                      setIsLoadingFolder(true);
+                      try {
+                        if (onLoadBellFolders) {
+                          await onLoadBellFolders(chosen, false);
+                        } else if (onLoadBellFolder) {
+                          for (let i = 0; i < chosen.length; i += 1) {
+                            await onLoadBellFolder(chosen[i], i > 0);
+                          }
+                        }
+                        setSelectedChannelIds(null);
+                        setCheckResult(null);
+                      } finally {
+                        setIsLoadingFolder(false);
+                      }
+                    }}
+                    className="inline-flex h-8 items-center gap-1 rounded-md bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-40"
+                  >
+                    {isLoadingFolder && <Loader2 className="h-3 w-3 animate-spin" />}
+                    Load Selected ({selectedFolderIds.length})
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      selectedFolderIds.length === 0 || isLoadingFolder || isChecking || isApplying
+                    }
+                    onClick={async () => {
+                      const chosen = bellFolders.filter((f) => selectedFolderIds.includes(f.id));
+                      if (chosen.length === 0) return;
+                      setIsLoadingFolder(true);
+                      try {
+                        if (onLoadBellFolders) {
+                          await onLoadBellFolders(chosen, true);
+                        } else if (onLoadBellFolder) {
+                          for (const folder of chosen) {
+                            await onLoadBellFolder(folder, true);
+                          }
+                        }
+                        setSelectedChannelIds(null);
+                        setCheckResult(null);
+                      } finally {
+                        setIsLoadingFolder(false);
+                      }
+                    }}
+                    className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                  >
+                    + Merge Selected ({selectedFolderIds.length})
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {bellFolders.map((f) => {
+                  const checked = selectedFolderIds.includes(f.id);
+                  return (
+                    <label
+                      key={f.id}
+                      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                        checked
+                          ? 'border-red-300 bg-red-50/60 text-slate-900'
+                          : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() =>
+                          setSelectedFolderIds((prev) =>
+                            prev.includes(f.id)
+                              ? prev.filter((id) => id !== f.id)
+                              : [...prev, f.id]
+                          )
+                        }
+                        className="h-3.5 w-3.5 rounded border-slate-300 text-red-600 focus:ring-red-600"
+                      />
+                      <span>{f.name}</span>
+                      <span className="font-mono text-[11px] text-slate-500">
+                        ({f.channels.length})
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
             </div>
           )}
 

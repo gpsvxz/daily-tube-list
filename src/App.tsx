@@ -66,7 +66,9 @@ import {
 } from './lib/apiCost';
 import { explainError, type FriendlyError } from './lib/errorGuide';
 import {
+  deleteBellFolderFromFirestore,
   loadUserStateFromFirestore,
+  saveBellFolderToFirestore,
   saveFullStateToFirestore,
 } from './lib/firestoreStore';
 import {
@@ -84,8 +86,10 @@ import type {
   AutomationConfig,
   BackgroundJob,
   BellBackfillApplyResult,
+  BellChannelFolder,
   QuotaUsageSummary,
   YouTubePlaylistSummary,
+  YouTubeSubscriptionChannel,
   YouTubeSyncPreviewPayload,
   YouTubeVideoItem,
 } from './types';
@@ -203,6 +207,8 @@ export default function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [isMutating, setIsMutating] = useState(false);
   const [isLoadingFirebase, setIsLoadingFirebase] = useState(false);
+  const [bellFolders, setBellFolders] = useState<BellChannelFolder[]>([]);
+  const [isSyncingBellFirebase, setIsSyncingBellFirebase] = useState(false);
   const [syncPreviewModal, setSyncPreviewModal] = useState<YouTubeSyncPreviewPayload | null>(null);
   const [selectedPushLocalIds, setSelectedPushLocalIds] = useState<string[]>([]);
   const [isApplyingSync, setIsApplyingSync] = useState(false);
@@ -360,8 +366,10 @@ export default function App() {
 
         const fsState = await loadUserStateFromFirestore(authedUser.uid);
         if (fsState) {
+          setBellFolders(fsState.bellFolders || []);
           await hydrateStateApi(fsState);
         } else {
+          setBellFolders([]);
           const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
           if (session.config.timezone === 'UTC' && localTz && localTz !== 'UTC') {
             await updateConfig({ timezone: localTz });
@@ -399,6 +407,7 @@ export default function App() {
         return;
       }
 
+      setBellFolders(fsState.bellFolders || []);
       await hydrateStateApi(fsState);
       const data = await fetchDashboard();
       setPlaylists(data.playlists);
@@ -439,7 +448,7 @@ export default function App() {
         0
       );
       notify(
-        `Loaded ${fsState.playlists.length} playlist(s) (${cachedVideoCount.toLocaleString()} cached video${cachedVideoCount === 1 ? '' : 's'}) and settings from Firebase (0 YouTube API units).`,
+        `Loaded ${fsState.playlists.length} playlist(s) (${cachedVideoCount.toLocaleString()} cached video${cachedVideoCount === 1 ? '' : 's'}), ${(fsState.bellFolders || []).length} bell folder(s), and settings from Firebase (0 YouTube API units).`,
         'success'
       );
     } catch (err) {
@@ -451,6 +460,175 @@ export default function App() {
       setIsLoadingFirebase(false);
     }
   }, [user?.uid, selectedPlaylistId, handleAuthError, notify]);
+
+  const handleSaveBellFolder = useCallback(
+    async (
+      name: string,
+      channels: YouTubeSubscriptionChannel[],
+      existingId?: string
+    ): Promise<BellChannelFolder | null> => {
+      if (!user?.uid) {
+        notify('Please sign in with Google before saving bell folders to Firebase.', 'error');
+        return null;
+      }
+      const folderId =
+        existingId ||
+        `bf_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+      try {
+        const saved = await saveBellFolderToFirestore(
+          user.uid,
+          { id: folderId, name, channels },
+          config || undefined
+        );
+        if (!saved) {
+          notify('Could not save folder to Firebase.', 'error');
+          return null;
+        }
+        setBellFolders((prev) => {
+          const next = prev.some((f) => f.id === saved.id)
+            ? prev.map((f) => (f.id === saved.id ? saved : f))
+            : [...prev, saved];
+          return next.sort((a, b) =>
+            a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true })
+          );
+        });
+        notify(
+          `${existingId ? 'Updated' : 'Saved'} bell folder "${saved.name}" (${saved.channels.length} channel${saved.channels.length === 1 ? '' : 's'}) in Firebase.`,
+          'success'
+        );
+        return saved;
+      } catch (err) {
+        notify(err, 'error');
+        return null;
+      }
+    },
+    [user?.uid, config, notify]
+  );
+
+  const handleDeleteBellFolder = useCallback(
+    async (folderId: string): Promise<void> => {
+      if (!user?.uid) return;
+      const target = bellFolders.find((f) => f.id === folderId);
+      try {
+        await deleteBellFolderFromFirestore(user.uid, folderId);
+        setBellFolders((prev) => prev.filter((f) => f.id !== folderId));
+        notify(
+          `Deleted bell folder${target ? ` "${target.name}"` : ''} from Firebase.`,
+          'success'
+        );
+      } catch (err) {
+        notify(err, 'error');
+      }
+    },
+    [user?.uid, bellFolders, notify]
+  );
+
+  const handleActivateBellChannels = useCallback(
+    async (
+      channels: YouTubeSubscriptionChannel[],
+      options?: { merge?: boolean; folderName?: string; folderNames?: string[] }
+    ): Promise<AutomationConfig | null> => {
+      try {
+        const mergedMap = new Map<string, YouTubeSubscriptionChannel>();
+        if (options?.merge && config) {
+          for (const ch of config.bellChannels || []) {
+            mergedMap.set(ch.channelId, ch);
+          }
+          for (const id of config.bellChannelIds || []) {
+            if (!mergedMap.has(id)) {
+              mergedMap.set(id, {
+                channelId: id,
+                title: id,
+                description: '',
+                thumbnailUrl: '',
+              });
+            }
+          }
+        }
+        for (const ch of channels) {
+          if (ch.channelId) mergedMap.set(ch.channelId, ch);
+        }
+
+        const nextChannels = [...mergedMap.values()].slice(0, 500);
+        const nextIds = nextChannels.map((c) => c.channelId);
+
+        const res = await updateConfig({
+          channelFilterMode: 'bell_only',
+          bellChannelIds: nextIds,
+          bellChannels: nextChannels,
+        });
+        setConfig(res.config);
+        setQuotaUsage(res.quotaUsage);
+        setPreviewPlaylistName(res.previewPlaylistName);
+        await persistToFirestore();
+
+        const names = options?.folderNames?.filter(Boolean);
+        if (names && names.length > 1) {
+          const preview = names.slice(0, 3).map((n) => `"${n}"`).join(', ');
+          const extra = names.length > 3 ? ` +${names.length - 3} more` : '';
+          notify(
+            `${options?.merge ? 'Merged' : 'Loaded'} ${names.length} folders (${preview}${extra}) — ${nextIds.length} active bell channel${nextIds.length === 1 ? '' : 's'} saved to Firebase (0 API units).`,
+            'success'
+          );
+        } else {
+          const singleName = names?.[0] || options?.folderName;
+          if (singleName) {
+            notify(
+              `${options?.merge ? 'Merged' : 'Loaded'} folder "${singleName}" (${nextIds.length} active bell channel${nextIds.length === 1 ? '' : 's'}) and saved to Firebase (0 API units).`,
+              'success'
+            );
+          } else {
+            notify(
+              `Saved ${nextIds.length} active notification-bell channel${nextIds.length === 1 ? '' : 's'} to Firebase (0 API units).`,
+              'success'
+            );
+          }
+        }
+        return res.config;
+      } catch (err) {
+        if (!handleAuthError(err)) {
+          notify(err, 'error');
+        }
+        return null;
+      }
+    },
+    [config, handleAuthError, notify, persistToFirestore]
+  );
+
+  const handleReloadBellFromFirebase = useCallback(async (): Promise<void> => {
+    if (!user?.uid) {
+      notify('Please sign in with Google before loading bell data from Firebase.', 'error');
+      return;
+    }
+    setIsSyncingBellFirebase(true);
+    try {
+      const fsState = await loadUserStateFromFirestore(user.uid);
+      if (!fsState) {
+        notify('No saved notification bell data found in Firebase yet.', 'error');
+        return;
+      }
+      setBellFolders(fsState.bellFolders || []);
+      const res = await updateConfig({
+        channelFilterMode: fsState.config.channelFilterMode,
+        bellChannelIds: fsState.config.bellChannelIds,
+        bellChannels: fsState.config.bellChannels,
+        excludedChannelIds: fsState.config.excludedChannelIds,
+      });
+      setConfig(res.config);
+      setQuotaUsage(res.quotaUsage);
+      setPreviewPlaylistName(res.previewPlaylistName);
+      notify(
+        `Loaded ${fsState.config.bellChannelIds.length} active bell channel(s) and ${(fsState.bellFolders || []).length} folder(s) from Firebase (0 API units).`,
+        'success'
+      );
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        notify(err, 'error');
+      }
+    } finally {
+      setIsSyncingBellFirebase(false);
+    }
+  }, [user?.uid, handleAuthError, notify]);
 
   const loginFlowActiveRef = useRef(false);
   const bootedUidRef = useRef<string | null>(null);
@@ -560,6 +738,7 @@ export default function App() {
     setPlaylists([]);
     setItems([]);
     setJobs([]);
+    setBellFolders([]);
     setSelectedPlaylistId('');
     setLastYouTubeSyncAt(null);
     setQuotaUsage(null);
@@ -1724,6 +1903,8 @@ export default function App() {
                   quotaUsage={quotaUsage}
                   previewPlaylistName={previewPlaylistName}
                   playlists={playlists}
+                  bellFolders={bellFolders}
+                  isSyncingBellFirebase={isSyncingBellFirebase}
                   onConfirmApiCost={confirmApiUsage}
                   onConfigSaved={(updated, preview, updatedQuota) => {
                     const storageChanged = updated.storageMode !== config.storageMode;
@@ -1742,6 +1923,10 @@ export default function App() {
                       void persistToFirestore();
                     }
                   }}
+                  onSaveBellFolder={handleSaveBellFolder}
+                  onDeleteBellFolder={handleDeleteBellFolder}
+                  onActivateBellChannels={handleActivateBellChannels}
+                  onReloadBellFromFirebase={handleReloadBellFromFirebase}
                   onNotify={notify}
                 />
               )}
@@ -1783,6 +1968,7 @@ export default function App() {
         playlists={playlists}
         initialPlaylistId={selectedPlaylistId}
         config={config}
+        bellFolders={bellFolders}
         quotaUsage={quotaUsage}
         onClose={() => setBellBackfillOpen(false)}
         onGoToAutomation={() => setActiveTab('automation')}
@@ -1792,6 +1978,19 @@ export default function App() {
           setConfig(res.config);
           setQuotaUsage(res.quotaUsage);
           await persistToFirestore();
+        }}
+        onLoadBellFolder={async (folder, merge) => {
+          await handleActivateBellChannels(folder.channels, {
+            merge,
+            folderName: folder.name,
+          });
+        }}
+        onLoadBellFolders={async (folders, merge) => {
+          const combined = folders.flatMap((f) => f.channels);
+          await handleActivateBellChannels(combined, {
+            merge,
+            folderNames: folders.map((f) => f.name),
+          });
         }}
         onConfirmApiCost={confirmApiUsage}
         onCompleted={async (result: BellBackfillApplyResult) => {
