@@ -113,6 +113,21 @@ function makeLocalId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
 }
 
+function computePlaylistUpdatedAt(
+  publishedAt: string,
+  items: YouTubeVideoItem[]
+): string {
+  let maxMs = Date.parse(publishedAt);
+  if (!Number.isFinite(maxMs)) maxMs = 0;
+  for (const item of items) {
+    const t = Date.parse(item.addedAt || '') || Date.parse(item.publishedAt || '') || 0;
+    if (Number.isFinite(t) && t > maxMs) {
+      maxMs = t;
+    }
+  }
+  return maxMs > 0 ? new Date(maxMs).toISOString() : publishedAt;
+}
+
 function toPlaylistSummary(pl: LocalPlaylistRecord): YouTubePlaylistSummary {
   return {
     id: pl.id,
@@ -121,6 +136,7 @@ function toPlaylistSummary(pl: LocalPlaylistRecord): YouTubePlaylistSummary {
     itemCount: pl.items.length,
     privacyStatus: pl.privacyStatus,
     publishedAt: pl.publishedAt,
+    updatedAt: computePlaylistUpdatedAt(pl.publishedAt, pl.items),
     thumbnailUrl: pl.items[0]?.thumbnailUrl || '',
     isDailyGenerated: pl.isDailyGenerated,
     storageSource: 'local',
@@ -197,6 +213,7 @@ export function listCachedYouTubePlaylistSummaries(userId: string): YouTubePlayl
     itemCount: Math.max(pl.itemCount ?? 0, pl.items?.length ?? 0),
     privacyStatus: pl.privacyStatus,
     publishedAt: pl.publishedAt,
+    updatedAt: computePlaylistUpdatedAt(pl.publishedAt, pl.items || []),
     thumbnailUrl: pl.thumbnailUrl || pl.items[0]?.thumbnailUrl || '',
     isDailyGenerated: pl.isDailyGenerated,
     storageSource: 'youtube' as const,

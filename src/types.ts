@@ -41,6 +41,7 @@ export interface YouTubePlaylistSummary {
   itemCount: number;
   privacyStatus: string;
   publishedAt: string;
+  updatedAt?: string;
   thumbnailUrl: string;
   isDailyGenerated: boolean;
   storageSource?: StorageMode;

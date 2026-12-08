@@ -673,6 +673,18 @@ export const standaloneBackend = {
   async fetchDashboard(): Promise<DashboardPayload> {
     const uid = getUid();
     const state = loadState(uid);
+    const computeUpdatedAt = (publishedAt: string, items: YouTubeVideoItem[]): string => {
+      let maxMs = Date.parse(publishedAt);
+      if (!Number.isFinite(maxMs)) maxMs = 0;
+      for (const item of items) {
+        const t = Date.parse(item.addedAt || '') || Date.parse(item.publishedAt || '') || 0;
+        if (Number.isFinite(t) && t > maxMs) {
+          maxMs = t;
+        }
+      }
+      return maxMs > 0 ? new Date(maxMs).toISOString() : publishedAt;
+    };
+
     const localSummaries: YouTubePlaylistSummary[] = [...state.localPlaylists]
       .sort((a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt))
       .map((pl) => ({
@@ -682,6 +694,7 @@ export const standaloneBackend = {
         itemCount: pl.items.length,
         privacyStatus: pl.privacyStatus,
         publishedAt: pl.publishedAt,
+        updatedAt: computeUpdatedAt(pl.publishedAt, pl.items),
         thumbnailUrl: pl.items[0]?.thumbnailUrl || '',
         isDailyGenerated: pl.isDailyGenerated,
         storageSource: 'local',
@@ -694,6 +707,7 @@ export const standaloneBackend = {
       itemCount: Math.max(pl.itemCount ?? 0, pl.items?.length ?? 0),
       privacyStatus: pl.privacyStatus,
       publishedAt: pl.publishedAt,
+      updatedAt: computeUpdatedAt(pl.publishedAt, pl.items || []),
       thumbnailUrl: pl.thumbnailUrl || pl.items[0]?.thumbnailUrl || '',
       isDailyGenerated: pl.isDailyGenerated,
       storageSource: 'youtube',

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
+  ArrowUpDown,
   Bell,
   Calendar,
   CheckCircle2,
@@ -68,6 +69,12 @@ import {
   loadUserStateFromFirestore,
   saveFullStateToFirestore,
 } from './lib/firestoreStore';
+import {
+  isValidPlaylistSortOption,
+  PLAYLIST_SORT_OPTIONS,
+  sortPlaylists,
+  type PlaylistSortOption,
+} from './lib/playlistSort';
 import {
   isValidVideoSortOption,
   sortVideoItems,
@@ -143,6 +150,22 @@ export default function App() {
   const [playlists, setPlaylists] = useState<YouTubePlaylistSummary[]>([]);
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string>('');
   const [playlistSearch, setPlaylistSearch] = useState('');
+  const [playlistSort, setPlaylistSort] = useState<PlaylistSortOption>(() => {
+    try {
+      const saved = window.localStorage.getItem('queueday_playlist_sort');
+      return isValidPlaylistSortOption(saved) ? saved : 'default';
+    } catch {
+      return 'default';
+    }
+  });
+  const handleChangePlaylistSort = useCallback((nextSort: PlaylistSortOption) => {
+    setPlaylistSort(nextSort);
+    try {
+      window.localStorage.setItem('queueday_playlist_sort', nextSort);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
 
   const [items, setItems] = useState<YouTubeVideoItem[]>([]);
   const [videoSort, setVideoSort] = useState<VideoSortOption>(() => {
@@ -248,6 +271,14 @@ export default function App() {
         const res = await fetchPlaylistItems(playlistId, refresh);
         setItems(res.items);
         if (pl && !isLocalPlaylist(pl)) {
+          let maxMs = Date.parse(pl.updatedAt || pl.publishedAt || '') || 0;
+          for (const item of res.items) {
+            const t = Date.parse(item.addedAt || '') || Date.parse(item.publishedAt || '') || 0;
+            if (Number.isFinite(t) && t > maxMs) {
+              maxMs = t;
+            }
+          }
+          const nextUpdatedAt = maxMs > 0 ? new Date(maxMs).toISOString() : pl.updatedAt || pl.publishedAt;
           setPlaylists((prev) =>
             prev.map((p) =>
               p.id === playlistId
@@ -255,6 +286,7 @@ export default function App() {
                     ...p,
                     itemsLoaded: true,
                     itemCount: Math.max(p.itemCount, res.items.length),
+                    updatedAt: nextUpdatedAt,
                   }
                 : p
             )
@@ -875,11 +907,16 @@ export default function App() {
     }
   };
 
+  const sortedPlaylists = useMemo(
+    () => sortPlaylists(playlists, playlistSort, config?.pinnedPlaylistIds || []),
+    [playlists, playlistSort, config?.pinnedPlaylistIds]
+  );
+
   const filteredPlaylists = useMemo(() => {
     const q = playlistSearch.trim().toLowerCase();
-    if (!q) return playlists;
-    return playlists.filter((p) => p.title.toLowerCase().includes(q));
-  }, [playlists, playlistSearch]);
+    if (!q) return sortedPlaylists;
+    return sortedPlaylists.filter((p) => p.title.toLowerCase().includes(q));
+  }, [sortedPlaylists, playlistSearch]);
 
   const emptyCount = useMemo(
     () => playlists.filter((p) => p.itemCount === 0).length,
@@ -888,8 +925,8 @@ export default function App() {
 
   const selectedPlaylist = playlists.find((p) => p.id === selectedPlaylistId);
   const playerDestinationOptions = useMemo(
-    () => playlists.filter((p) => p.id !== selectedPlaylistId),
-    [playlists, selectedPlaylistId]
+    () => sortedPlaylists.filter((p) => p.id !== selectedPlaylistId),
+    [sortedPlaylists, selectedPlaylistId]
   );
 
   return (
@@ -1291,7 +1328,7 @@ export default function App() {
                   <div className="my-1 h-px w-8 bg-slate-200" />
 
                   <div className="flex max-h-[calc(100vh-18rem)] w-full flex-col items-center gap-1 overflow-y-auto">
-                    {playlists.map((pl) => {
+                    {sortedPlaylists.map((pl) => {
                       const isSelected =
                         pl.id === selectedPlaylistId && activeTab === 'playlists';
                       const isLocal =
@@ -1446,6 +1483,31 @@ export default function App() {
                       className="h-9 w-full rounded-lg border border-slate-300 bg-white pl-8 pr-3 text-sm text-slate-900 focus:border-red-600 focus:outline-none"
                     />
                   </div>
+
+                  <div className="mt-2 flex items-center gap-2">
+                    <label
+                      htmlFor="playlist-sort-select"
+                      className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-slate-500"
+                    >
+                      <ArrowUpDown className="h-3.5 w-3.5 text-slate-400" />
+                      Sort
+                    </label>
+                    <select
+                      id="playlist-sort-select"
+                      value={playlistSort}
+                      onChange={(e) =>
+                        handleChangePlaylistSort(e.target.value as PlaylistSortOption)
+                      }
+                      aria-label="Sort Your Playlists"
+                      className="h-8 min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2 text-xs font-medium text-slate-800 focus:border-red-600 focus:outline-none"
+                    >
+                      {PLAYLIST_SORT_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
 
                 <div className="flex-1 overflow-y-auto p-3">
@@ -1597,7 +1659,7 @@ export default function App() {
             <div className="mx-auto max-w-[1100px]">
               {activeTab === 'playlists' && (
                 <PlaylistsView
-                  playlists={playlists}
+                  playlists={sortedPlaylists}
                   selectedPlaylist={selectedPlaylist}
                   items={sortedItems}
                   isLoadingItems={isLoadingItems}
