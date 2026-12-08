@@ -15,7 +15,9 @@ import type {
 } from './server/types.ts';
 import {
   addVideoToLocalPlaylist,
+  applyPlaylistBellBackfill,
   applyYouTubeSync,
+  checkPlaylistBellBackfill,
   clearActiveSession,
   createLocalPlaylistRecord,
   deleteEntirePlaylist,
@@ -119,11 +121,38 @@ async function requireGoogleAuth(
   }
 }
 
+function resolveServerPort(isProd: boolean): number {
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--port' && i + 1 < argv.length) {
+      const parsed = Number(argv[i + 1]);
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    } else if (arg.startsWith('--port=')) {
+      const parsed = Number(arg.slice('--port='.length));
+      if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    }
+  }
+
+  const defaultDevPort = Number(process.env.DEFAULT_APP_PORT || 3000) || 3000;
+  const nginxPort = Number(process.env.NGINX_PORT || 8080) || 8080;
+  const envPort = Number(process.env.PORT);
+
+  if (!isProd) {
+    if (!Number.isFinite(envPort) || envPort <= 0 || envPort === nginxPort) {
+      return defaultDevPort;
+    }
+    return envPort;
+  }
+
+  return Number.isFinite(envPort) && envPort > 0 ? envPort : defaultDevPort;
+}
+
 async function createServer(): Promise<void> {
   const app = express();
   app.set('trust proxy', 1);
-  const port = Number(process.env.PORT || 3000);
   const isProd = process.env.NODE_ENV === 'production';
+  const port = resolveServerPort(isProd);
 
   app.use(express.json({ limit: '2mb' }));
 
@@ -247,7 +276,7 @@ async function createServer(): Promise<void> {
     const pushLocalIds = Array.isArray(body?.pushLocalIds)
       ? body.pushLocalIds
           .filter((id): id is string => typeof id === 'string' && SAFE_ID_REGEX.test(id))
-          .slice(0, 100)
+          .slice(0, 2000)
       : [];
     try {
       const result = await applyYouTubeSync(auth.userId, auth.token, { pushLocalIds });
@@ -393,7 +422,19 @@ async function createServer(): Promise<void> {
     if (Array.isArray(body.pinnedPlaylistIds)) {
       patch.pinnedPlaylistIds = body.pinnedPlaylistIds
         .filter((id): id is string => typeof id === 'string' && SAFE_ID_REGEX.test(id))
-        .slice(0, 200);
+        .slice(0, 2000);
+    }
+
+    if (Array.isArray(body.hiddenVideoIds)) {
+      patch.hiddenVideoIds = body.hiddenVideoIds
+        .filter((id): id is string => typeof id === 'string' && /^[A-Za-z0-9_-]{6,32}$/.test(id))
+        .slice(0, 1000);
+    }
+
+    if (Array.isArray(body.watchedVideoIds)) {
+      patch.watchedVideoIds = body.watchedVideoIds
+        .filter((id): id is string => typeof id === 'string' && /^[A-Za-z0-9_-]{6,32}$/.test(id))
+        .slice(0, 1000);
     }
 
     const updated = updateUserConfig(auth.userId, patch);
@@ -638,6 +679,148 @@ async function createServer(): Promise<void> {
     }
   );
 
+  app.post(
+    '/api/playlists/:playlistId/bell-backfill/check',
+    requireGoogleAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const auth = req.auth!;
+      const playlistId = req.params.playlistId;
+      if (typeof playlistId !== 'string' || !SAFE_ID_REGEX.test(playlistId)) {
+        res.status(400).json({ error: 'Invalid playlist ID.' });
+        return;
+      }
+      const body = req.body as {
+        days?: unknown;
+        filters?: Record<string, unknown>;
+      };
+      const rawDays = typeof body?.days === 'number' ? body.days : Number(body?.days ?? 7);
+      const days = Number.isFinite(rawDays) ? Math.max(1, Math.min(365, Math.round(rawDays))) : 7;
+
+      const rawFilters = body?.filters && typeof body.filters === 'object' ? body.filters : {};
+      const sanitizedFilters = {
+        excludeWatched:
+          typeof rawFilters.excludeWatched === 'boolean' ? rawFilters.excludeWatched : true,
+        excludePlaylistIds: Array.isArray(rawFilters.excludePlaylistIds)
+          ? rawFilters.excludePlaylistIds
+              .filter((id): id is string => typeof id === 'string' && SAFE_ID_REGEX.test(id))
+              .slice(0, 2000)
+          : [],
+        excludeHidden:
+          typeof rawFilters.excludeHidden === 'boolean' ? rawFilters.excludeHidden : true,
+        excludeShorts: Boolean(rawFilters.excludeShorts),
+        excludeLivestreams: Boolean(rawFilters.excludeLivestreams),
+        minDurationMin:
+          typeof rawFilters.minDurationMin === 'number' && Number.isFinite(rawFilters.minDurationMin)
+            ? Math.max(0, Math.min(1440, rawFilters.minDurationMin))
+            : null,
+        maxDurationMin:
+          typeof rawFilters.maxDurationMin === 'number' && Number.isFinite(rawFilters.maxDurationMin)
+            ? Math.max(0, Math.min(1440, rawFilters.maxDurationMin))
+            : null,
+        includeKeywords:
+          typeof rawFilters.includeKeywords === 'string'
+            ? rawFilters.includeKeywords.slice(0, 300)
+            : '',
+        excludeKeywords:
+          typeof rawFilters.excludeKeywords === 'string'
+            ? rawFilters.excludeKeywords.slice(0, 300)
+            : '',
+        channelIds: Array.isArray(rawFilters.channelIds)
+          ? rawFilters.channelIds
+              .filter((id): id is string => typeof id === 'string' && SAFE_ID_REGEX.test(id))
+              .slice(0, 1000)
+          : [],
+        includeVideoDetails: Boolean(rawFilters.includeVideoDetails),
+      };
+
+      try {
+        const result = await checkPlaylistBellBackfill(
+          auth.userId,
+          auth.token,
+          playlistId,
+          days,
+          sanitizedFilters
+        );
+        res.json(result);
+      } catch (err) {
+        res.status(errorStatusFor(err)).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Failed to check playlist and notification bell channels.',
+        });
+      }
+    }
+  );
+
+  app.post(
+    '/api/playlists/:playlistId/bell-backfill/apply',
+    requireGoogleAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const auth = req.auth!;
+      const playlistId = req.params.playlistId;
+      if (typeof playlistId !== 'string' || !SAFE_ID_REGEX.test(playlistId)) {
+        res.status(400).json({ error: 'Invalid playlist ID.' });
+        return;
+      }
+
+      const body = req.body as {
+        mode?: unknown;
+        videos?: unknown;
+      };
+      const mode: StorageMode = body?.mode === 'local' ? 'local' : 'youtube';
+      if (!Array.isArray(body?.videos) || body.videos.length === 0) {
+        res.status(400).json({ error: 'Select at least one video to input.' });
+        return;
+      }
+
+      const sanitizedVideos = [];
+      for (const raw of body.videos.slice(0, 5000)) {
+        if (!raw || typeof raw !== 'object') continue;
+        const item = raw as Record<string, unknown>;
+        if (typeof item.videoId !== 'string' || !/^[A-Za-z0-9_-]{6,32}$/.test(item.videoId)) {
+          continue;
+        }
+        sanitizedVideos.push({
+          videoId: item.videoId,
+          title: typeof item.title === 'string' ? item.title.slice(0, 200) : `Video (${item.videoId})`,
+          channelId: typeof item.channelId === 'string' ? item.channelId.slice(0, 64) : '',
+          channelTitle:
+            typeof item.channelTitle === 'string' ? item.channelTitle.slice(0, 120) : 'YouTube',
+          publishedAt:
+            typeof item.publishedAt === 'string' ? item.publishedAt.slice(0, 64) : new Date().toISOString(),
+          thumbnailUrl:
+            typeof item.thumbnailUrl === 'string'
+              ? item.thumbnailUrl.slice(0, 300)
+              : `https://i.ytimg.com/vi/${item.videoId}/hqdefault.jpg`,
+        });
+      }
+
+      if (sanitizedVideos.length === 0) {
+        res.status(400).json({ error: 'No valid videos were provided.' });
+        return;
+      }
+
+      try {
+        const result = await applyPlaylistBellBackfill(
+          auth.userId,
+          auth.token,
+          playlistId,
+          mode,
+          sanitizedVideos
+        );
+        res.json(result);
+      } catch (err) {
+        res.status(errorStatusFor(err)).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Failed to input bell channel videos into playlist.',
+        });
+      }
+    }
+  );
+
   app.get('/api/notifications', requireGoogleAuth, async (req: AuthenticatedRequest, res) => {
     const auth = req.auth!;
     const forceRefresh = req.query.refresh === '1';
@@ -811,7 +994,7 @@ async function createServer(): Promise<void> {
 
     const validIds = body.playlistIds
       .filter((id): id is string => typeof id === 'string' && SAFE_ID_REGEX.test(id))
-      .slice(0, 100);
+      .slice(0, 2000);
 
     if (validIds.length === 0) {
       res.status(400).json({ error: 'No valid playlist IDs were provided.' });
@@ -904,7 +1087,7 @@ export class ErrorOverlay extends HTMLElement {}
 
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);

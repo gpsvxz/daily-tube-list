@@ -1,6 +1,7 @@
 import { motion, useMotionValue, useTransform } from 'motion/react';
 import { ArrowRight, CheckSquare, Film, Play, Square, Trash2 } from 'lucide-react';
 import type { YouTubeVideoItem } from '../types';
+import type { VideoSortOption } from '../lib/videoSort';
 
 interface SwipeableVideoRowProps {
   video: YouTubeVideoItem;
@@ -8,6 +9,7 @@ interface SwipeableVideoRowProps {
   checked: boolean;
   hasDestination: boolean;
   isBusy: boolean;
+  sortBy?: VideoSortOption;
   onToggleSelect: (playlistItemId: string) => void;
   onSelectPlaylist: (playlistId: string) => void;
   onWatch: (video: YouTubeVideoItem) => void;
@@ -23,6 +25,7 @@ export function SwipeableVideoRow({
   checked,
   hasDestination,
   isBusy,
+  sortBy = 'playlist',
   onToggleSelect,
   onSelectPlaylist,
   onWatch,
@@ -34,6 +37,10 @@ export function SwipeableVideoRow({
   const removeOpacity = useTransform(x, [-SWIPE_THRESHOLD, -15], [1, 0]);
 
   const pubDate = video.publishedAt ? new Date(video.publishedAt).toLocaleDateString() : '';
+  const addedDate = video.addedAt ? new Date(video.addedAt).toLocaleDateString() : '';
+  const isSortAdded = sortBy === 'newest_added' || sortBy === 'oldest_added';
+  const isSortReleased = sortBy === 'newest_released' || sortBy === 'oldest_released';
+  const showAdded = Boolean(addedDate && (isSortAdded || addedDate !== pubDate));
   const playlists = video.inPlaylists || [];
 
   return (
@@ -131,7 +138,19 @@ export function SwipeableVideoRow({
                   <span className="mx-1.5" aria-hidden="true">
                     ·
                   </span>
-                  <span className="font-mono tabular-nums">{pubDate}</span>
+                  <span className={isSortReleased ? 'font-medium text-slate-700' : undefined}>
+                    Released <span className="font-mono tabular-nums">{pubDate}</span>
+                  </span>
+                </>
+              )}
+              {showAdded && (
+                <>
+                  <span className="mx-1.5" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className={isSortAdded ? 'font-medium text-slate-700' : undefined}>
+                    Added <span className="font-mono tabular-nums">{addedDate}</span>
+                  </span>
                 </>
               )}
             </p>

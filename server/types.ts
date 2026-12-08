@@ -24,6 +24,8 @@ export interface AutomationConfig {
   excludedChannelIds: string[];
   lastScheduledRunDate: string | null; // YYYY-MM-DD
   pinnedPlaylistIds: string[];
+  hiddenVideoIds: string[];
+  watchedVideoIds: string[];
 }
 
 export interface QuotaUsageSummary {
@@ -43,6 +45,7 @@ export interface YouTubePlaylistSummary {
   thumbnailUrl: string;
   isDailyGenerated: boolean;
   storageSource?: StorageMode;
+  itemsLoaded?: boolean;
 }
 
 export interface YouTubeVideoItem {
@@ -157,6 +160,7 @@ export interface PersistedPlaylistSnapshot {
   thumbnailUrl: string;
   isDailyGenerated: boolean;
   storageSource: StorageMode;
+  itemCount: number;
   items: YouTubeVideoItem[];
 }
 
@@ -191,3 +195,64 @@ export interface YouTubeSyncPreviewPayload {
   appliedResult?: YouTubeSyncApplyResult;
   quotaUsage: QuotaUsageSummary;
 }
+
+export interface BellBackfillFilters {
+  excludeWatched?: boolean;
+  excludePlaylistIds?: string[];
+  excludeHidden?: boolean;
+  excludeShorts?: boolean;
+  excludeLivestreams?: boolean;
+  minDurationMin?: number | null;
+  maxDurationMin?: number | null;
+  includeKeywords?: string;
+  excludeKeywords?: string;
+  channelIds?: string[];
+  includeVideoDetails?: boolean;
+}
+
+export interface BellBackfillCandidateVideo {
+  videoId: string;
+  title: string;
+  channelId: string;
+  channelTitle: string;
+  publishedAt: string;
+  thumbnailUrl: string;
+  durationSeconds?: number;
+  liveBroadcastContent?: string;
+}
+
+export interface BellBackfillCheckPayload {
+  playlistId: string;
+  playlistTitle: string;
+  playlistStorageSource: StorageMode;
+  days: number;
+  cutoffIso: string;
+  bellChannelCount: number;
+  channelsScanned: number;
+  existingVideoCount: number;
+  totalFoundInWindow: number;
+  alreadyInPlaylistCount: number;
+  excludedByWatchedCount: number;
+  excludedByOtherPlaylistsCount: number;
+  excludedByHiddenCount: number;
+  excludedByFiltersCount: number;
+  watchedPlaylistTitle: string | null;
+  videosToInput: BellBackfillCandidateVideo[];
+  checkApiUnitsUsed: number;
+  willCreateYouTubePlaylist: boolean;
+  youtubeTargetPlaylistId: string | null;
+  estimatedPushApiUnits: number;
+  quotaUsage: QuotaUsageSummary;
+}
+
+export interface BellBackfillApplyResult {
+  mode: StorageMode;
+  targetPlaylistId: string;
+  targetPlaylistTitle: string;
+  videosAdded: number;
+  duplicatesSkipped: number;
+  createdYouTubePlaylist: boolean;
+  apiUnitsUsed: number;
+  quotaUsage: QuotaUsageSummary;
+}
+

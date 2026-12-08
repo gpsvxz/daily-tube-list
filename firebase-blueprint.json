@@ -80,7 +80,15 @@
         },
         "pinnedPlaylistIds": {
           "type": "array",
-          "description": "Ordered list of pinned playlist IDs shown at the top (max 200)."
+          "description": "Ordered list of pinned playlist IDs shown at the top (max 2000)."
+        },
+        "hiddenVideoIds": {
+          "type": "array",
+          "description": "List of hidden video IDs excluded from playlist backfill (max 1000)."
+        },
+        "watchedVideoIds": {
+          "type": "array",
+          "description": "List of watched video IDs excluded from playlist backfill (max 1000)."
         },
         "lastScheduledRunDate": {
           "type": "string",
@@ -118,6 +126,8 @@
         "bellChannels",
         "excludedChannelIds",
         "pinnedPlaylistIds",
+        "hiddenVideoIds",
+        "watchedVideoIds",
         "lastScheduledRunDate",
         "lastYouTubeSyncAt",
         "createdAt",
@@ -174,7 +184,7 @@
         },
         "items": {
           "type": "array",
-          "description": "Bounded array of playlist video items (max 500)."
+          "description": "Bounded array of playlist video items (max 2500)."
         },
         "createdAt": {
           "type": "string",

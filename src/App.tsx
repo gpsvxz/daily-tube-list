@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
+  Bell,
   Calendar,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Database,
   ListVideo,
   Loader2,
   LogOut,
@@ -18,8 +20,10 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { ApiCostConfirmModal } from './components/ApiCostConfirmModal';
 import { AutomationView } from './components/AutomationView';
 import { BackgroundRunsView } from './components/BackgroundRunsView';
+import { BellBackfillModal } from './components/BellBackfillModal';
 import { EmptyCleanupView } from './components/EmptyCleanupView';
 import { ErrorGuideBanner } from './components/ErrorGuideBanner';
 import { NotificationsView } from './components/NotificationsView';
@@ -48,14 +52,31 @@ import {
   updateConfig,
 } from './lib/api';
 import { clearInMemoryToken, googleSignIn, initAuth, logout } from './lib/auth';
+import {
+  estimateCreatePlaylistCost,
+  estimateDailySyncCost,
+  estimateExportLocalToYouTubeCost,
+  estimateLoadOrRefreshPlaylistCost,
+  estimateMoveVideosCost,
+  estimateSyncSelectedDaysCost,
+  estimateSyncYouTubePreviewCost,
+  isLocalPlaylist,
+  type ApiCostEstimate,
+} from './lib/apiCost';
 import { explainError, type FriendlyError } from './lib/errorGuide';
 import {
   loadUserStateFromFirestore,
   saveFullStateToFirestore,
 } from './lib/firestoreStore';
+import {
+  isValidVideoSortOption,
+  sortVideoItems,
+  type VideoSortOption,
+} from './lib/videoSort';
 import type {
   AutomationConfig,
   BackgroundJob,
+  BellBackfillApplyResult,
   QuotaUsageSummary,
   YouTubePlaylistSummary,
   YouTubeSyncPreviewPayload,
@@ -124,6 +145,24 @@ export default function App() {
   const [playlistSearch, setPlaylistSearch] = useState('');
 
   const [items, setItems] = useState<YouTubeVideoItem[]>([]);
+  const [videoSort, setVideoSort] = useState<VideoSortOption>(() => {
+    try {
+      const saved = window.localStorage.getItem('queueday_video_sort');
+      return isValidVideoSortOption(saved) ? saved : 'playlist';
+    } catch {
+      return 'playlist';
+    }
+  });
+  const handleChangeVideoSort = useCallback((nextSort: VideoSortOption) => {
+    setVideoSort(nextSort);
+    try {
+      window.localStorage.setItem('queueday_video_sort', nextSort);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
+  const sortedItems = useMemo(() => sortVideoItems(items, videoSort), [items, videoSort]);
+
   const [isLoadingDashboard, setIsLoadingDashboard] = useState(false);
   const [isLoadingItems, setIsLoadingItems] = useState(false);
 
@@ -135,12 +174,35 @@ export default function App() {
 
   const [targetPlaylistId, setTargetPlaylistId] = useState('');
   const [activePlayerVideo, setActivePlayerVideo] = useState<YouTubeVideoItem | null>(null);
+  const [playerQueueOverride, setPlayerQueueOverride] = useState<YouTubeVideoItem[] | null>(null);
   const [syncDaysOpen, setSyncDaysOpen] = useState(false);
+  const [bellBackfillOpen, setBellBackfillOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [isMutating, setIsMutating] = useState(false);
+  const [isLoadingFirebase, setIsLoadingFirebase] = useState(false);
   const [syncPreviewModal, setSyncPreviewModal] = useState<YouTubeSyncPreviewPayload | null>(null);
   const [selectedPushLocalIds, setSelectedPushLocalIds] = useState<string[]>([]);
   const [isApplyingSync, setIsApplyingSync] = useState(false);
+
+  const [apiConfirmState, setApiConfirmState] = useState<{
+    estimate: ApiCostEstimate;
+    resolve: (accepted: boolean) => void;
+  } | null>(null);
+
+  const playlistsRef = useRef<YouTubePlaylistSummary[]>(playlists);
+  playlistsRef.current = playlists;
+
+  const confirmApiUsage = useCallback((estimate: ApiCostEstimate): Promise<boolean> => {
+    if (estimate.estimatedUnits <= 0) {
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      setApiConfirmState((prev) => {
+        if (prev) prev.resolve(false);
+        return { estimate, resolve };
+      });
+    });
+  }, []);
 
   const [banner, setBanner] = useState<
     | { type: 'success'; message: string }
@@ -167,15 +229,42 @@ export default function App() {
   }, []);
 
   const loadPlaylistVideos = useCallback(
-    async (playlistId: string, refresh = false) => {
+    async (playlistId: string, refresh = false, skipConfirm = false) => {
       if (!playlistId) {
         setItems([]);
         return;
       }
+      const pl = playlistsRef.current.find((p) => p.id === playlistId);
+      if (!skipConfirm && pl) {
+        const est = estimateLoadOrRefreshPlaylistCost(pl, refresh);
+        if (est.estimatedUnits > 0) {
+          const ok = await confirmApiUsage(est);
+          if (!ok) return;
+        }
+      }
+
       setIsLoadingItems(true);
       try {
         const res = await fetchPlaylistItems(playlistId, refresh);
         setItems(res.items);
+        if (pl && !isLocalPlaylist(pl)) {
+          setPlaylists((prev) =>
+            prev.map((p) =>
+              p.id === playlistId
+                ? {
+                    ...p,
+                    itemsLoaded: true,
+                    itemCount: Math.max(p.itemCount, res.items.length),
+                  }
+                : p
+            )
+          );
+          if (refresh || pl.itemsLoaded === false) {
+            void fetchDashboard()
+              .then((dash) => setQuotaUsage(dash.quotaUsage))
+              .catch(() => {});
+          }
+        }
       } catch (err) {
         if (!handleAuthError(err)) {
           notify(err, 'error');
@@ -184,7 +273,7 @@ export default function App() {
         setIsLoadingItems(false);
       }
     },
-    [handleAuthError, notify]
+    [confirmApiUsage, handleAuthError, notify]
   );
 
   const persistToFirestore = useCallback(
@@ -261,6 +350,76 @@ export default function App() {
     [handleAuthError, notify, persistToFirestore, refreshDashboard]
   );
 
+  const handleLoadFromFirebase = useCallback(async () => {
+    if (!user?.uid) {
+      notify('Please sign in with Google before loading from Firebase.', 'error');
+      return;
+    }
+    setIsLoadingFirebase(true);
+    setIsLoadingDashboard(true);
+    try {
+      const fsState = await loadUserStateFromFirestore(user.uid);
+      if (!fsState) {
+        notify(
+          'No saved data found in Firebase Firestore yet for this account.',
+          'error'
+        );
+        return;
+      }
+
+      await hydrateStateApi(fsState);
+      const data = await fetchDashboard();
+      setPlaylists(data.playlists);
+      setConfig(data.config);
+      setJobs(data.jobs);
+      setQuotaUsage(data.quotaUsage);
+      setLastYouTubeSyncAt(data.lastYouTubeSyncAt || null);
+      setPreviewPlaylistName(data.previewPlaylistName);
+      if (data.config.targetWatchedPlaylistId) {
+        setTargetPlaylistId(data.config.targetWatchedPlaylistId);
+      }
+
+      const nextSelectedId =
+        selectedPlaylistId && data.playlists.some((p) => p.id === selectedPlaylistId)
+          ? selectedPlaylistId
+          : data.playlists.find((p) => p.isDailyGenerated)?.id ||
+            data.playlists[0]?.id ||
+            '';
+      setSelectedPlaylistId(nextSelectedId);
+
+      if (nextSelectedId) {
+        const selectedSummary = data.playlists.find((p) => p.id === nextSelectedId);
+        if (
+          selectedSummary &&
+          (isLocalPlaylist(selectedSummary) || selectedSummary.itemsLoaded !== false)
+        ) {
+          const res = await fetchPlaylistItems(nextSelectedId, false);
+          setItems(res.items);
+        } else {
+          setItems([]);
+        }
+      } else {
+        setItems([]);
+      }
+
+      const cachedVideoCount = fsState.playlists.reduce(
+        (sum, pl) => sum + (Array.isArray(pl.items) ? pl.items.length : 0),
+        0
+      );
+      notify(
+        `Loaded ${fsState.playlists.length} playlist(s) (${cachedVideoCount.toLocaleString()} cached video${cachedVideoCount === 1 ? '' : 's'}) and settings from Firebase (0 YouTube API units).`,
+        'success'
+      );
+    } catch (err) {
+      if (!handleAuthError(err)) {
+        notify(err, 'error');
+      }
+    } finally {
+      setIsLoadingDashboard(false);
+      setIsLoadingFirebase(false);
+    }
+  }, [user?.uid, selectedPlaylistId, handleAuthError, notify]);
+
   const loginFlowActiveRef = useRef(false);
   const bootedUidRef = useRef<string | null>(null);
 
@@ -284,7 +443,13 @@ export default function App() {
 
   useEffect(() => {
     if (!needsAuth && selectedPlaylistId) {
-      void loadPlaylistVideos(selectedPlaylistId);
+      const pl = playlistsRef.current.find((p) => p.id === selectedPlaylistId);
+      if (pl && !isLocalPlaylist(pl) && pl.itemsLoaded === false) {
+        // Uncached YouTube playlist: don't consume API units automatically without confirmation
+        setItems([]);
+        return;
+      }
+      void loadPlaylistVideos(selectedPlaylistId, false, true);
     } else if (!selectedPlaylistId) {
       setItems([]);
     }
@@ -365,6 +530,7 @@ export default function App() {
     setJobs([]);
     setSelectedPlaylistId('');
     setLastYouTubeSyncAt(null);
+    setQuotaUsage(null);
   };
 
   const handleTogglePin = async (playlistId: string) => {
@@ -399,6 +565,9 @@ export default function App() {
   };
 
   const handlePreviewSync = async () => {
+    const confirmed = await confirmApiUsage(estimateSyncYouTubePreviewCost(playlists));
+    if (!confirmed) return;
+
     setIsMutating(true);
     try {
       const res = await previewYouTubeSyncApi();
@@ -461,6 +630,9 @@ export default function App() {
   };
 
   const handleTriggerDailySync = async () => {
+    const confirmed = await confirmApiUsage(estimateDailySyncCost(config, playlists));
+    if (!confirmed) return;
+
     setIsMutating(true);
     try {
       const { job } = await triggerDailySync();
@@ -513,7 +685,15 @@ export default function App() {
     }
   };
 
-  const handleTriggerSyncDays = async (dates: string[], createEmptyIfNone: boolean) => {
+  const handleTriggerSyncDays = async (
+    dates: string[],
+    createEmptyIfNone: boolean
+  ): Promise<boolean> => {
+    const confirmed = await confirmApiUsage(
+      estimateSyncSelectedDaysCost(config, dates.length, playlists)
+    );
+    if (!confirmed) return false;
+
     setIsMutating(true);
     try {
       const { job } = await triggerSyncSelectedDays({ dates, createEmptyIfNone });
@@ -522,10 +702,12 @@ export default function App() {
         `Queued background playlist sync for ${dates.length} selected day(s).`,
         'success'
       );
+      return true;
     } catch (err) {
       if (!handleAuthError(err)) {
         notify(err, 'error');
       }
+      return true;
     } finally {
       setIsMutating(false);
     }
@@ -577,6 +759,18 @@ export default function App() {
       return;
     }
 
+    const sourcePl = playlists.find((p) => p.id === selectedPlaylistId);
+    const destPl = playlists.find((p) => p.id === destId);
+    const moveEst = estimateMoveVideosCost(
+      sourcePl,
+      destPl,
+      1,
+      Boolean(config?.autoCleanupEmptySource),
+      items.length
+    );
+    const confirmed = await confirmApiUsage(moveEst);
+    if (!confirmed) return;
+
     await handleMoveVideos(
       [video],
       destId,
@@ -609,6 +803,11 @@ export default function App() {
   };
 
   const handleCreatePlaylist = async (title: string) => {
+    const confirmed = await confirmApiUsage(
+      estimateCreatePlaylistCost(config?.storageMode || 'local', title)
+    );
+    if (!confirmed) return null;
+
     try {
       const res = await createPlaylistApi({
         title,
@@ -628,6 +827,14 @@ export default function App() {
   };
 
   const handleExportToYouTube = async (playlistId: string) => {
+    const localPl = playlists.find((p) => p.id === playlistId);
+    if (localPl) {
+      const confirmed = await confirmApiUsage(
+        estimateExportLocalToYouTubeCost(localPl, playlists)
+      );
+      if (!confirmed) return;
+    }
+
     setIsMutating(true);
     try {
       const { job } = await exportLocalPlaylistToYouTubeApi(playlistId);
@@ -687,10 +894,10 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
-      {/* Strict 3-Zone Top Bar Contract */}
+      {/* Sticky Top Header */}
       <header className="sticky top-0 z-30 border-b border-slate-200 bg-white">
-        <div className="mx-auto flex h-16 max-w-[1440px] items-center justify-between gap-8 px-6">
-          {/* Zone 1: Single-element brand wordmark */}
+        <div className="mx-auto flex h-16 max-w-[1440px] items-center justify-between gap-3 px-4 sm:gap-6 sm:px-6">
+          {/* Zone 1: Brand wordmark */}
           <a
             href="#top"
             onClick={(e) => {
@@ -704,7 +911,7 @@ export default function App() {
 
           {/* Zone 2: Concise single-line nav links */}
           {!needsAuth ? (
-            <nav className="hidden md:flex items-center gap-6 text-sm font-medium">
+            <nav className="hidden lg:flex items-center gap-6 text-sm font-medium">
               {(
                 [
                   { id: 'playlists', label: 'Playlists' },
@@ -741,7 +948,7 @@ export default function App() {
               })}
             </nav>
           ) : (
-            <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600">
+            <nav className="hidden lg:flex items-center gap-6 text-sm font-medium text-slate-600">
               <a
                 href="#workflow"
                 className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
@@ -769,8 +976,53 @@ export default function App() {
             </nav>
           )}
 
-          {/* Zone 3: Single primary action */}
-          <div className="shrink-0">
+          {/* Zone 3: Always-visible API Quota + Primary action */}
+          <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
+            {(() => {
+              const used = quotaUsage?.estimatedUnitsUsed ?? 0;
+              const limit = quotaUsage?.dailyLimit ?? 10000;
+              const pct = Math.min(100, Math.round((used / Math.max(1, limit)) * 100));
+              const remaining = Math.max(0, limit - used);
+              const barColor =
+                pct >= 85 ? 'bg-red-600' : pct >= 60 ? 'bg-amber-500' : 'bg-emerald-600';
+              const textColor =
+                pct >= 85
+                  ? 'text-red-700'
+                  : pct >= 60
+                  ? 'text-amber-700'
+                  : 'text-slate-900';
+
+              return (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!needsAuth) setActiveTab('automation');
+                  }}
+                  title={`YouTube Data API v3 Quota (${quotaUsage?.datePt || 'Today'} PT): ${used.toLocaleString()} used / ${limit.toLocaleString()} limit (${remaining.toLocaleString()} left)`}
+                  className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-left transition-colors hover:bg-slate-100"
+                >
+                  <div className="leading-tight">
+                    <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-500">
+                      <span>API Quota</span>
+                      <span className="hidden sm:inline font-mono tabular-nums text-slate-400">
+                        ({pct}%)
+                      </span>
+                    </div>
+                    <div className={`font-mono text-xs font-semibold tabular-nums ${textColor}`}>
+                      {quotaUsage ? used.toLocaleString() : needsAuth ? '0' : '—'} /{' '}
+                      {limit.toLocaleString()}
+                    </div>
+                  </div>
+                  <div className="hidden sm:block h-1.5 w-12 overflow-hidden rounded-full bg-slate-200">
+                    <div
+                      className={`h-full transition-all duration-300 ${barColor}`}
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                </button>
+              );
+            })()}
+
             {needsAuth ? (
               <button
                 type="button"
@@ -785,14 +1037,17 @@ export default function App() {
                 type="button"
                 onClick={handleTriggerDailySync}
                 disabled={isMutating || hasRunningJobs}
-                className="inline-flex h-10 items-center gap-2 whitespace-nowrap shrink-0 rounded-lg bg-red-600 px-4 text-sm font-semibold text-white transition-colors hover:bg-red-700 focus-visible:outline-2 focus-visible:outline-red-600 disabled:opacity-60"
+                className="inline-flex h-10 items-center gap-2 whitespace-nowrap shrink-0 rounded-lg bg-red-600 px-3.5 sm:px-4 text-sm font-semibold text-white transition-colors hover:bg-red-700 focus-visible:outline-2 focus-visible:outline-red-600 disabled:opacity-60"
               >
                 {hasRunningJobs ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
                 ) : (
                   <Play className="h-4 w-4" />
                 )}
-                {hasRunningJobs ? 'Sync Running...' : 'Run Daily Sync'}
+                <span className="hidden sm:inline">
+                  {hasRunningJobs ? 'Sync Running...' : 'Run Daily Sync'}
+                </span>
+                <span className="sm:hidden">{hasRunningJobs ? 'Syncing' : 'Sync'}</span>
               </button>
             )}
           </div>
@@ -801,7 +1056,7 @@ export default function App() {
 
       {/* Mobile Nav Switcher */}
       {!needsAuth && (
-        <div className="border-b border-slate-200 bg-white px-4 py-2 md:hidden">
+        <div className="border-b border-slate-200 bg-white px-4 py-2 lg:hidden">
           <div className="flex items-center gap-2 overflow-x-auto">
             {(
               [
@@ -1011,6 +1266,27 @@ export default function App() {
                   >
                     <Calendar className="h-4 w-4" />
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => setBellBackfillOpen(true)}
+                    title="Input Missing Bell Videos"
+                    className="flex h-10 w-10 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-red-600 transition-colors hover:bg-slate-100"
+                  >
+                    <Bell className="h-4 w-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleLoadFromFirebase()}
+                    disabled={isLoadingFirebase || isMutating || isApplyingSync}
+                    title="Load from Firebase (0 YouTube API units)"
+                    className="flex h-10 w-10 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-emerald-600 transition-colors hover:bg-slate-100 disabled:opacity-50"
+                  >
+                    {isLoadingFirebase ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Database className="h-4 w-4" />
+                    )}
+                  </button>
 
                   <div className="my-1 h-px w-8 bg-slate-200" />
 
@@ -1030,6 +1306,9 @@ export default function App() {
                           onClick={() => {
                             setSelectedPlaylistId(pl.id);
                             setActiveTab('playlists');
+                            if (!isLocalPlaylist(pl) && pl.itemsLoaded === false) {
+                              void loadPlaylistVideos(pl.id, false, false);
+                            }
                           }}
                           title={`${pl.title} (${isLocal ? 'Local Queue' : 'YouTube'}, ${pl.itemCount} items)${isPinned ? ' · Pinned' : ''}`}
                           className={`relative flex h-10 w-10 shrink-0 items-center justify-center rounded-lg transition-colors ${
@@ -1115,6 +1394,16 @@ export default function App() {
                     </button>
                     <button
                       type="button"
+                      onClick={() => setBellBackfillOpen(true)}
+                      disabled={playlists.length === 0}
+                      className="mt-1.5 inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50"
+                      title="Check a playlist against your Notification Bell list for custom-days missing videos"
+                    >
+                      <Bell className="h-3.5 w-3.5 text-red-600" />
+                      Fill Playlist from Bell
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => void handlePreviewSync()}
                       disabled={isMutating || hasRunningJobs || isApplyingSync}
                       className="mt-1.5 inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50"
@@ -1122,6 +1411,20 @@ export default function App() {
                     >
                       <RefreshCw className={`h-3.5 w-3.5 text-red-600 ${isMutating || isApplyingSync ? 'animate-spin' : ''}`} />
                       Sync YouTube Data
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleLoadFromFirebase()}
+                      disabled={isLoadingFirebase || isMutating || isApplyingSync}
+                      className="mt-1.5 inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-100 disabled:opacity-50"
+                      title="Pull saved playlists, cached videos, and settings from Firebase Firestore (uses 0 YouTube API units)"
+                    >
+                      {isLoadingFirebase ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-600" />
+                      ) : (
+                        <Database className="h-3.5 w-3.5 text-emerald-600" />
+                      )}
+                      <span>{isLoadingFirebase ? 'Loading Firebase...' : 'Load from Firebase'}</span>
                     </button>
                     {lastYouTubeSyncAt && (
                       <p className="mt-1.5 text-[11px] text-slate-500">
@@ -1178,6 +1481,9 @@ export default function App() {
                               onClick={() => {
                                 setSelectedPlaylistId(pl.id);
                                 setActiveTab('playlists');
+                                if (!isLocalPlaylist(pl) && pl.itemsLoaded === false) {
+                                  void loadPlaylistVideos(pl.id, false, false);
+                                }
                               }}
                               className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
                             >
@@ -1220,7 +1526,7 @@ export default function App() {
                                     : 'text-slate-500'
                                 }`}
                               >
-                                {pl.itemCount === 0 ? 'Empty' : pl.itemCount}
+                                {pl.itemCount === 0 ? 'Empty' : pl.itemCount.toLocaleString()}
                               </span>
                             </button>
 
@@ -1293,22 +1599,33 @@ export default function App() {
                 <PlaylistsView
                   playlists={playlists}
                   selectedPlaylist={selectedPlaylist}
-                  items={items}
+                  items={sortedItems}
                   isLoadingItems={isLoadingItems}
                   targetPlaylistId={targetPlaylistId}
                   autoCleanupEmptySource={Boolean(config?.autoCleanupEmptySource)}
                   storageMode={config?.storageMode || 'local'}
                   pinnedPlaylistIds={config?.pinnedPlaylistIds || []}
+                  sortBy={videoSort}
+                  quotaUsage={quotaUsage}
                   isBusy={isMutating}
+                  onChangeSortBy={handleChangeVideoSort}
                   onChangeTargetPlaylistId={setTargetPlaylistId}
                   onSelectPlaylist={(id) => {
                     setSelectedPlaylistId(id);
                     setActiveTab('playlists');
+                    const target = playlists.find((p) => p.id === id);
+                    if (target && !isLocalPlaylist(target) && target.itemsLoaded === false) {
+                      void loadPlaylistVideos(id, false, false);
+                    }
                   }}
                   onCreatePlaylist={handleCreatePlaylist}
                   onOpenSyncDays={() => setSyncDaysOpen(true)}
-                  onRefreshItems={() => void loadPlaylistVideos(selectedPlaylistId, true)}
-                  onOpenPlayer={(video) => setActivePlayerVideo(video)}
+                  onRefreshItems={() => void loadPlaylistVideos(selectedPlaylistId, true, false)}
+                  onLoadUncachedItems={(pl) => void loadPlaylistVideos(pl.id, false, false)}
+                  onOpenPlayer={(video, queueOverride) => {
+                    setActivePlayerVideo(video);
+                    setPlayerQueueOverride(queueOverride || null);
+                  }}
                   onExportToYouTube={handleExportToYouTube}
                   onMoveVideos={handleMoveVideos}
                   onRemoveVideos={handleRemoveVideos}
@@ -1317,6 +1634,9 @@ export default function App() {
                   }}
                   onTogglePin={handleTogglePin}
                   onDeleteEntirePlaylist={handleDeleteEntirePlaylist}
+                  onOpenBellBackfill={() => setBellBackfillOpen(true)}
+                  onLoadFromFirebase={() => void handleLoadFromFirebase()}
+                  isLoadingFirebase={isLoadingFirebase}
                 />
               )}
 
@@ -1324,6 +1644,7 @@ export default function App() {
                 <NotificationsView
                   playlists={playlists}
                   defaultTargetPlaylistId={selectedPlaylistId || targetPlaylistId}
+                  onConfirmApiCost={confirmApiUsage}
                   onWatchVideo={(video) => setActivePlayerVideo(video)}
                   onAddedToPlaylist={() => void refreshDashboard().then(() => persistToFirestore())}
                   onError={(err) => {
@@ -1341,6 +1662,7 @@ export default function App() {
                   quotaUsage={quotaUsage}
                   previewPlaylistName={previewPlaylistName}
                   playlists={playlists}
+                  onConfirmApiCost={confirmApiUsage}
                   onConfigSaved={(updated, preview, updatedQuota) => {
                     const storageChanged = updated.storageMode !== config.storageMode;
                     setConfig(updated);
@@ -1366,6 +1688,7 @@ export default function App() {
                 <EmptyCleanupView
                   playlists={playlists}
                   storageMode={config?.storageMode || 'local'}
+                  quotaUsage={quotaUsage}
                   isLoading={isLoadingDashboard}
                   isDeleting={isMutating}
                   onRefresh={() => void refreshDashboard()}
@@ -1393,15 +1716,55 @@ export default function App() {
         onSubmit={handleTriggerSyncDays}
       />
 
+      <BellBackfillModal
+        isOpen={bellBackfillOpen}
+        playlists={playlists}
+        initialPlaylistId={selectedPlaylistId}
+        config={config}
+        quotaUsage={quotaUsage}
+        onClose={() => setBellBackfillOpen(false)}
+        onGoToAutomation={() => setActiveTab('automation')}
+        onQuotaUpdated={(quota) => setQuotaUsage(quota)}
+        onUpdateConfig={async (patch) => {
+          const res = await updateConfig(patch);
+          setConfig(res.config);
+          setQuotaUsage(res.quotaUsage);
+          await persistToFirestore();
+        }}
+        onConfirmApiCost={confirmApiUsage}
+        onCompleted={async (result: BellBackfillApplyResult) => {
+          await refreshDashboard();
+          const reloadId = result.targetPlaylistId || selectedPlaylistId;
+          if (reloadId) {
+            await loadPlaylistVideos(reloadId, false, true);
+          }
+          await persistToFirestore();
+          notify(
+            result.mode === 'local'
+              ? `Added ${result.videosAdded} missing bell video(s) to local playlist "${result.targetPlaylistTitle}" (0 API units). Saved to Firebase.`
+              : `Pushed ${result.videosAdded} missing bell video(s) to YouTube playlist "${result.targetPlaylistTitle}" (${result.apiUnitsUsed} API unit${result.apiUnitsUsed === 1 ? '' : 's'} used). Saved to Firebase.`,
+            'success'
+          );
+        }}
+        onError={(err) => {
+          if (!handleAuthError(err)) {
+            notify(err, 'error');
+          }
+        }}
+      />
+
       <VideoPlayerModal
         video={activePlayerVideo}
-        queue={items}
+        queue={playerQueueOverride || sortedItems}
         sourcePlaylistTitle={selectedPlaylist?.title || 'Daily Playlist'}
         destinationOptions={playerDestinationOptions}
         targetPlaylistId={targetPlaylistId}
         isMoving={isMutating}
         onChangeTargetPlaylistId={setTargetPlaylistId}
-        onClose={() => setActivePlayerVideo(null)}
+        onClose={() => {
+          setActivePlayerVideo(null);
+          setPlayerQueueOverride(null);
+        }}
         onMoveAndAdvance={(video, next, destId) =>
           void handleMoveFromPlayer(video, next, destId)
         }
@@ -1599,6 +1962,22 @@ export default function App() {
           </div>
         );
       })()}
+
+      <ApiCostConfirmModal
+        estimate={apiConfirmState?.estimate || null}
+        quotaUsage={quotaUsage}
+        isBusy={isMutating || isApplyingSync}
+        onConfirm={() => {
+          const resolver = apiConfirmState?.resolve;
+          setApiConfirmState(null);
+          resolver?.(true);
+        }}
+        onCancel={() => {
+          const resolver = apiConfirmState?.resolve;
+          setApiConfirmState(null);
+          resolver?.(false);
+        }}
+      />
     </div>
   );
 }

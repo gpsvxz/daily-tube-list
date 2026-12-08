@@ -1,11 +1,13 @@
 import { useMemo, useState } from 'react';
 import { CheckSquare, FolderOpen, RefreshCw, Square, Trash2 } from 'lucide-react';
-import type { StorageMode, YouTubePlaylistSummary } from '../types';
+import { estimateDeleteEmptyPlaylistsCost } from '../lib/apiCost';
+import type { QuotaUsageSummary, StorageMode, YouTubePlaylistSummary } from '../types';
 import { ConfirmModal } from './ConfirmModal';
 
 interface EmptyCleanupViewProps {
   playlists: YouTubePlaylistSummary[];
   storageMode?: StorageMode;
+  quotaUsage?: QuotaUsageSummary | null;
   isLoading: boolean;
   isDeleting: boolean;
   onRefresh: () => void;
@@ -15,6 +17,7 @@ interface EmptyCleanupViewProps {
 export function EmptyCleanupView({
   playlists,
   storageMode = 'local',
+  quotaUsage = null,
   isLoading,
   isDeleting,
   onRefresh,
@@ -50,9 +53,15 @@ export function EmptyCleanupView({
     );
   };
 
-  const selectedTitles = emptyPlaylists
-    .filter((p) => validSelectedIds.includes(p.id))
-    .map((p) => p.title);
+  const selectedPlaylists = useMemo(
+    () => emptyPlaylists.filter((p) => validSelectedIds.includes(p.id)),
+    [emptyPlaylists, validSelectedIds]
+  );
+  const selectedTitles = selectedPlaylists.map((p) => p.title);
+  const deleteApiCost = useMemo(
+    () => estimateDeleteEmptyPlaylistsCost(selectedPlaylists, playlists),
+    [selectedPlaylists, playlists]
+  );
 
   const handleConfirmedDelete = async () => {
     await onDeleteEmptyPlaylists(validSelectedIds);
@@ -202,14 +211,15 @@ export function EmptyCleanupView({
 
       <ConfirmModal
         isOpen={confirmOpen}
-        title={`Delete ${selectedTitles.length} empty playlist${selectedTitles.length === 1 ? '' : 's'}?`}
-        description={
-          storageMode === 'local'
-            ? 'This removes the selected empty local playlists from QueueDay.'
-            : 'This permanently removes the selected empty playlists from your YouTube account. This action cannot be undone.'
-        }
+        title={deleteApiCost.title}
+        description={deleteApiCost.description}
         items={selectedTitles}
-        confirmLabel={`Delete ${selectedTitles.length} Playlist${selectedTitles.length === 1 ? '' : 's'}`}
+        confirmLabel={
+          deleteApiCost.confirmLabel ||
+          `Delete ${selectedTitles.length} Playlist${selectedTitles.length === 1 ? '' : 's'}`
+        }
+        apiCost={deleteApiCost}
+        quotaUsage={quotaUsage}
         isDestructive
         isBusy={isDeleting}
         onConfirm={handleConfirmedDelete}

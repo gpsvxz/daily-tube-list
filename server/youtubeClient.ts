@@ -41,9 +41,17 @@ export async function verifyGoogleAccessToken(
     };
   }
 
-  const res = await fetch(`${GOOGLE_TOKENINFO_URL}?access_token=${encodeURIComponent(token)}`, {
-    signal: AbortSignal.timeout(8000),
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${GOOGLE_TOKENINFO_URL}?access_token=${encodeURIComponent(token)}`, {
+      signal: AbortSignal.timeout(12_000),
+    });
+  } catch {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    res = await fetch(`${GOOGLE_TOKENINFO_URL}?access_token=${encodeURIComponent(token)}`, {
+      signal: AbortSignal.timeout(12_000),
+    });
+  }
   if (!res.ok) {
     tokenVerificationCache.delete(tokenKey);
     throw new Error('Invalid or expired Google OAuth2 access token. Please sign in again.');
@@ -134,16 +142,42 @@ async function youtubeFetch<T>(
   const isWrite = method !== 'GET';
   const estimatedUnits = isWrite ? 50 : 1;
   const userId = tokenToUserIdMap.get(hashToken(token));
+  const maxAttempts = isWrite ? 1 : 3;
 
-  const res = await fetch(`${YOUTUBE_API_BASE}${path}`, {
-    ...init,
-    signal: init.signal || AbortSignal.timeout(10000),
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-      ...(init.headers || {}),
-    },
-  });
+  let res!: Response;
+  let lastFetchError: unknown = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      res = await fetch(`${YOUTUBE_API_BASE}${path}`, {
+        ...init,
+        signal: init.signal || AbortSignal.timeout(20_000),
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          ...(init.headers || {}),
+        },
+      });
+
+      if (!isWrite && (res.status === 429 || res.status >= 500) && attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, 450 * attempt));
+        continue;
+      }
+      break;
+    } catch (err) {
+      lastFetchError = err;
+      if (attempt < maxAttempts) {
+        await new Promise((resolve) => setTimeout(resolve, 450 * attempt));
+        continue;
+      }
+      const code = (err as { cause?: { code?: string }; code?: string })?.cause?.code || (err as { code?: string })?.code;
+      const name = err instanceof Error ? err.name : '';
+      if (name === 'TimeoutError' || name === 'AbortError' || code === 'ETIMEDOUT') {
+        throw new Error('Request timed out while waiting for YouTube (ETIMEDOUT).');
+      }
+      throw err instanceof Error ? err : new Error(String(lastFetchError || 'YouTube network error.'));
+    }
+  }
 
   if (!res.ok) {
     let message = `YouTube API error (${res.status})`;
@@ -421,7 +455,7 @@ export async function deletePlaylistById(token: string, playlistId: string): Pro
 export async function listPlaylistItems(
   token: string,
   playlistId: string,
-  maxPages = 10
+  maxPages?: number
 ): Promise<YouTubeVideoItem[]> {
   const items: YouTubeVideoItem[] = [];
   let pageToken = '';
@@ -435,7 +469,7 @@ export async function listPlaylistItems(
     });
     if (pageToken) query.set('pageToken', pageToken);
 
-    const data = await youtubeFetch<{
+    let data: {
       nextPageToken?: string;
       items?: Array<{
         id: string;
@@ -458,7 +492,14 @@ export async function listPlaylistItems(
           videoPublishedAt?: string;
         };
       }>;
-    }>(`/playlistItems?${query.toString()}`, token);
+    };
+    try {
+      data = await youtubeFetch(`/playlistItems?${query.toString()}`, token);
+    } catch (fetchErr) {
+      // Retry once on transient network/timeout failure
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      data = await youtubeFetch(`/playlistItems?${query.toString()}`, token);
+    }
 
     for (const row of data.items || []) {
       const videoId = row.contentDetails?.videoId || row.snippet?.resourceId?.videoId;
@@ -484,7 +525,7 @@ export async function listPlaylistItems(
 
     pageToken = data.nextPageToken || '';
     page += 1;
-  } while (pageToken && page < maxPages);
+  } while (pageToken && (maxPages === undefined || page < maxPages));
 
   return items;
 }
@@ -656,7 +697,7 @@ export async function fetchRecentUploadsForChannel(
   channel: YouTubeSubscriptionChannel,
   cutoffIso: string,
   maxResults = 10,
-  options?: { rssOnly?: boolean }
+  options?: { rssOnly?: boolean; maxPages?: number }
 ): Promise<Array<{ videoId: string; title: string; channelTitle: string; publishedAt: string }>> {
   const cutoffMs = Date.parse(cutoffIso);
 
@@ -693,44 +734,63 @@ export async function fetchRecentUploadsForChannel(
 
   if (!uploadsPlaylistId) return [];
 
-  const query = new URLSearchParams({
-    part: 'snippet,contentDetails',
-    playlistId: uploadsPlaylistId,
-    maxResults: String(Math.min(50, Math.max(1, maxResults))),
-  });
+  const maxPages = Math.max(1, options?.maxPages ?? 1);
+  const matches: Array<{
+    videoId: string;
+    title: string;
+    channelTitle: string;
+    publishedAt: string;
+  }> = [];
+  let pageToken = '';
+  let page = 0;
 
   try {
-    const data = await youtubeFetch<{
-      items?: Array<{
-        snippet?: { title?: string; publishedAt?: string; channelTitle?: string };
-        contentDetails?: { videoId?: string; videoPublishedAt?: string };
-      }>;
-    }>(`/playlistItems?${query.toString()}`, token);
+    do {
+      const query = new URLSearchParams({
+        part: 'snippet,contentDetails',
+        playlistId: uploadsPlaylistId,
+        maxResults: String(Math.min(50, Math.max(1, maxResults))),
+      });
+      if (pageToken) query.set('pageToken', pageToken);
 
-    const matches: Array<{
-      videoId: string;
-      title: string;
-      channelTitle: string;
-      publishedAt: string;
-    }> = [];
+      const data = await youtubeFetch<{
+        nextPageToken?: string;
+        items?: Array<{
+          snippet?: { title?: string; publishedAt?: string; channelTitle?: string };
+          contentDetails?: { videoId?: string; videoPublishedAt?: string };
+        }>;
+      }>(`/playlistItems?${query.toString()}`, token);
 
-    for (const item of data.items || []) {
-      const videoId = item.contentDetails?.videoId;
-      const publishedAt = item.contentDetails?.videoPublishedAt || item.snippet?.publishedAt || '';
-      if (!videoId || !publishedAt) continue;
+      let reachedOlderThanCutoff = false;
+      for (const item of data.items || []) {
+        const videoId = item.contentDetails?.videoId;
+        const publishedAt = item.contentDetails?.videoPublishedAt || item.snippet?.publishedAt || '';
+        if (!videoId || !publishedAt) continue;
 
-      const pubMs = Date.parse(publishedAt);
-      if (!Number.isNaN(pubMs) && pubMs >= cutoffMs) {
-        matches.push({
-          videoId,
-          title: item.snippet?.title || 'Untitled Video',
-          channelTitle: item.snippet?.channelTitle || channel.title,
-          publishedAt,
-        });
+        const pubMs = Date.parse(publishedAt);
+        if (!Number.isNaN(pubMs)) {
+          if (pubMs >= cutoffMs) {
+            matches.push({
+              videoId,
+              title: item.snippet?.title || 'Untitled Video',
+              channelTitle: item.snippet?.channelTitle || channel.title,
+              publishedAt,
+            });
+          } else {
+            reachedOlderThanCutoff = true;
+          }
+        }
       }
-    }
 
-    return matches;
+      if (reachedOlderThanCutoff || matches.length >= maxResults) {
+        break;
+      }
+
+      pageToken = data.nextPageToken || '';
+      page += 1;
+    } while (pageToken && page < maxPages);
+
+    return matches.slice(0, maxResults);
   } catch (err) {
     // Some channels have empty or restricted uploads playlists (404 playlistNotFound)
     const status = (err as { status?: number }).status;
@@ -739,6 +799,58 @@ export async function fetchRecentUploadsForChannel(
     }
     throw err;
   }
+}
+
+export function parseIsoDurationToSeconds(iso: string): number {
+  const match = /^P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/i.exec(iso.trim());
+  if (!match) return 0;
+  const days = Number(match[1] || 0);
+  const hours = Number(match[2] || 0);
+  const minutes = Number(match[3] || 0);
+  const seconds = Number(match[4] || 0);
+  return days * 86400 + hours * 3600 + minutes * 60 + seconds;
+}
+
+export async function fetchVideoDetailsBatch(
+  token: string,
+  videoIds: string[]
+): Promise<Map<string, { durationSeconds?: number; liveBroadcastContent?: string }>> {
+  const result = new Map<string, { durationSeconds?: number; liveBroadcastContent?: string }>();
+  const uniqueIds = [...new Set(videoIds.filter((id) => typeof id === 'string' && id.length > 0))];
+  if (uniqueIds.length === 0) return result;
+
+  const chunks: string[][] = [];
+  for (let i = 0; i < uniqueIds.length; i += 50) {
+    chunks.push(uniqueIds.slice(i, i + 50));
+  }
+
+  await runWithConcurrency(chunks, 4, async (chunk) => {
+    const query = new URLSearchParams({
+      part: 'snippet,contentDetails',
+      id: chunk.join(','),
+      maxResults: '50',
+    });
+    const data = await youtubeFetch<{
+      items?: Array<{
+        id?: string;
+        snippet?: { liveBroadcastContent?: string };
+        contentDetails?: { duration?: string };
+      }>;
+    }>(`/videos?${query.toString()}`, token);
+
+    for (const item of data.items || []) {
+      if (!item.id) continue;
+      const durationSeconds = item.contentDetails?.duration
+        ? parseIsoDurationToSeconds(item.contentDetails.duration)
+        : undefined;
+      result.set(item.id, {
+        durationSeconds,
+        liveBroadcastContent: item.snippet?.liveBroadcastContent || 'none',
+      });
+    }
+  });
+
+  return result;
 }
 
 export async function buildPlaylistMembershipMap(
@@ -750,7 +862,7 @@ export async function buildPlaylistMembershipMap(
 
   await runWithConcurrency(nonEmpty, 6, async (pl) => {
     try {
-      const items = await listPlaylistItems(token, pl.id, 4);
+      const items = await listPlaylistItems(token, pl.id);
       const seenInThisPlaylist = new Set<string>();
       for (const item of items) {
         if (seenInThisPlaylist.has(item.videoId)) continue;

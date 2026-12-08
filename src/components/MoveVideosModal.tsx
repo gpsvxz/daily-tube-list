@@ -1,15 +1,17 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ArrowRight, FolderPlus, Loader2, X } from 'lucide-react';
-import type { YouTubePlaylistSummary, YouTubeVideoItem } from '../types';
+import { estimateMoveVideosCost } from '../lib/apiCost';
+import type { QuotaUsageSummary, YouTubePlaylistSummary, YouTubeVideoItem } from '../types';
 
 interface MoveVideosModalProps {
   isOpen: boolean;
   itemsToMove: YouTubeVideoItem[];
-  sourcePlaylistTitle: string;
+  sourcePlaylist: YouTubePlaylistSummary;
   destinationOptions: YouTubePlaylistSummary[];
   initialDestinationId: string;
   autoCleanupEmptySource: boolean;
   totalSourceItemsCount: number;
+  quotaUsage?: QuotaUsageSummary | null;
   isBusy: boolean;
   onCreatePlaylist: (title: string) => Promise<YouTubePlaylistSummary | null>;
   onConfirm: (destinationPlaylistId: string) => Promise<void>;
@@ -19,11 +21,12 @@ interface MoveVideosModalProps {
 export function MoveVideosModal({
   isOpen,
   itemsToMove,
-  sourcePlaylistTitle,
+  sourcePlaylist,
   destinationOptions,
   initialDestinationId,
   autoCleanupEmptySource,
   totalSourceItemsCount,
+  quotaUsage = null,
   isBusy,
   onCreatePlaylist,
   onConfirm,
@@ -41,11 +44,29 @@ export function MoveVideosModal({
     }
   }, [isOpen, initialDestinationId, destinationOptions]);
 
+  const selectedPlaylist = destinationOptions.find((p) => p.id === selectedDestId);
+
+  const moveCost = useMemo(
+    () =>
+      estimateMoveVideosCost(
+        sourcePlaylist,
+        selectedPlaylist,
+        itemsToMove.length,
+        autoCleanupEmptySource,
+        totalSourceItemsCount
+      ),
+    [sourcePlaylist, selectedPlaylist, itemsToMove.length, autoCleanupEmptySource, totalSourceItemsCount]
+  );
+
   if (!isOpen || itemsToMove.length === 0) return null;
 
-  const selectedPlaylist = destinationOptions.find((p) => p.id === selectedDestId);
   const willEmptySource =
     autoCleanupEmptySource && itemsToMove.length >= totalSourceItemsCount;
+  const remaining = quotaUsage
+    ? Math.max(0, quotaUsage.dailyLimit - quotaUsage.estimatedUnitsUsed)
+    : null;
+  const exceedsQuota =
+    remaining !== null && moveCost.estimatedUnits > 0 && moveCost.estimatedUnits > remaining;
 
   const handleCreateNew = async () => {
     if (!newTitle.trim()) return;
@@ -80,7 +101,7 @@ export function MoveVideosModal({
             </h2>
             <p className="mt-1 text-sm text-slate-600">
               Choose the destination playlist below. The video{itemsToMove.length === 1 ? '' : 's'}{' '}
-              will be added there and removed from &ldquo;{sourcePlaylistTitle}&rdquo;.
+              will be added there and removed from &ldquo;{sourcePlaylist.title}&rdquo;.
             </p>
           </div>
           <button
@@ -140,10 +161,11 @@ export function MoveVideosModal({
               className="h-10 w-full rounded-lg border border-slate-300 bg-white px-3 text-sm text-slate-900 focus:border-red-600 focus:outline-none"
             >
               {destinationOptions.map((pl) => {
-                const isPlLocal = pl.storageSource === 'local' || pl.id.startsWith('local_');
+                const isPlLocal =
+                  pl.storageSource === 'local' || pl.id.startsWith('loc_') || pl.id.startsWith('local_');
                 return (
                   <option key={pl.id} value={pl.id}>
-                    {isPlLocal ? '[Local] ' : '[YouTube] '} {pl.title} ({pl.itemCount} videos)
+                    {isPlLocal ? '[Local] ' : '[YouTube] '} {pl.title} ({pl.itemCount.toLocaleString()} videos)
                   </option>
                 );
               })}
@@ -152,7 +174,7 @@ export function MoveVideosModal({
         </div>
 
         {/* Affected Video List */}
-        <div className="mt-4 max-h-40 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 p-3">
+        <div className="mt-4 max-h-32 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 p-3">
           <p className="mb-1.5 text-xs font-medium text-slate-500">
             Selected video{itemsToMove.length === 1 ? '' : 's'} ({itemsToMove.length})
           </p>
@@ -167,9 +189,56 @@ export function MoveVideosModal({
 
         {willEmptySource && (
           <p className="mt-3 text-xs font-medium text-amber-800">
-            Auto-cleanup is enabled: because no videos will remain in &ldquo;{sourcePlaylistTitle}
+            Auto-cleanup is enabled: because no videos will remain in &ldquo;{sourcePlaylist.title}
             &rdquo;, the empty source playlist will also be deleted.
           </p>
+        )}
+
+        {/* API Cost Breakdown */}
+        {selectedPlaylist && !creatingNew && (
+          <div className="mt-4 rounded-xl border border-slate-200 bg-slate-900 p-3.5 text-white">
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-xs font-semibold uppercase tracking-wide text-slate-300">
+                YouTube API Cost
+              </span>
+              <span
+                className={`font-mono text-sm font-bold tabular-nums ${
+                  moveCost.estimatedUnits === 0 ? 'text-emerald-400' : 'text-amber-400'
+                }`}
+              >
+                {moveCost.unitLabel || `${moveCost.estimatedUnits} API units`}
+              </span>
+            </div>
+            {moveCost.breakdown.length > 0 && (
+              <ul className="mt-2 space-y-1 border-t border-slate-800 pt-2 text-[11px] text-slate-300">
+                {moveCost.breakdown.map((row, idx) => (
+                  <li key={`${row.label}-${idx}`} className="flex items-center justify-between gap-2">
+                    <span className="truncate">{row.label}</span>
+                    <span className="shrink-0 font-mono text-slate-100 tabular-nums">
+                      {row.units}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {quotaUsage && moveCost.estimatedUnits > 0 && (
+              <div className="mt-2 flex items-center justify-between border-t border-slate-800 pt-2 text-[11px] text-slate-300">
+                <span>Remaining today ({quotaUsage.datePt} PT)</span>
+                <span
+                  className={`font-mono font-semibold tabular-nums ${
+                    exceedsQuota ? 'text-red-400' : 'text-emerald-400'
+                  }`}
+                >
+                  {remaining?.toLocaleString()} left
+                </span>
+              </div>
+            )}
+            {exceedsQuota && (
+              <p className="mt-2 rounded bg-red-950/90 px-2.5 py-1 text-[11px] text-red-200">
+                Warning: Estimated usage exceeds your remaining daily quota.
+              </p>
+            )}
+          </div>
         )}
 
         <div className="mt-6 flex items-center justify-end gap-3">
@@ -193,6 +262,7 @@ export function MoveVideosModal({
               <ArrowRight className="h-4 w-4" />
             )}
             Move to {selectedPlaylist ? `"${selectedPlaylist.title}"` : 'Playlist'}
+            {moveCost.estimatedUnits > 0 ? ` (~${moveCost.estimatedUnits.toLocaleString()} units)` : ' (0 API)'}
           </button>
         </div>
       </div>

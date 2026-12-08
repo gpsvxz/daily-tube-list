@@ -7,7 +7,7 @@ interface SyncDaysModalProps {
   config: AutomationConfig | null;
   isBusy: boolean;
   onClose: () => void;
-  onSubmit: (dates: string[], createEmptyIfNone: boolean) => Promise<void>;
+  onSubmit: (dates: string[], createEmptyIfNone: boolean) => Promise<boolean | void>;
 }
 
 function getLocalYYYYMMDD(date: Date, timezone?: string): string {
@@ -113,8 +113,10 @@ export function SyncDaysModal({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (selectedDates.length === 0) return;
-    await onSubmit(selectedDates, createEmptyIfNone);
-    onClose();
+    const ok = await onSubmit(selectedDates, createEmptyIfNone);
+    if (ok !== false) {
+      onClose();
+    }
   };
 
   const template = config?.playlistTemplate || 'Daily Feed · {{date}}';

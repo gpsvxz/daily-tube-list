@@ -12,7 +12,7 @@ Automated daily YouTube subscription playlist builder, local queue manager, and 
 
 ## Prerequisites
 
-- **Node.js >= 22.12.0** (uses native TypeScript execution for `node server.ts`)
+- **Node.js >= 22.12.0** (Node.js 24 recommended)
 - Firebase project configured in `firebase-applet-config.json` with Firestore rules (`firestore.rules`) deployed
 
 ## Local Development
@@ -24,47 +24,41 @@ npm run dev
 
 App listens on `http://localhost:3000`.
 
-## Production Build & Start
+## Option A: Automatic GitHub Pages Web Deploy (Included in GitHub Actions)
 
-```bash
-npm install
-npm run build
-NODE_ENV=production npm start
-```
+QueueDay automatically falls back to browser-direct YouTube Data API v3 + Firebase Firestore when served from static hosting like GitHub Pages.
 
-Health check endpoint: `GET /api/health`
-
-## GitHub & Web Deployment Checklist
-
-### 1. Push to GitHub
+1. Push your repository to GitHub (`main` or `master` branch):
 
 ```bash
 git init
 git add .
-git commit -m "Initial QueueDay web deploy setup"
+git commit -m "Deploy QueueDay"
 git branch -M main
 git remote add origin https://github.com/<your-username>/<your-repo>.git
 git push -u origin main
 ```
 
-### 2. Deploy the Full-Stack App
+2. In your GitHub repository, go to **Settings → Pages → Build and deployment → Source** and select **GitHub Actions**.
+3. Re-run (or push to) the workflow — GitHub Actions will build `dist/` and publish your live site URL under **Actions → deploy → github-pages**.
+4. Whitelist your GitHub Pages domain (`<your-username>.github.io`) in Firebase & Google OAuth (see below).
 
-Because QueueDay includes both the React SPA and the Express backend (`server.ts`), deploy it as a Node/Docker web service on **Render**, **Railway**, **Fly.io**, or **Google Cloud Run**:
+## Option B: Full-Stack Node / Docker Web Hosting (Render, Railway, Fly.io, Cloud Run)
+
+Running the full Express + Vite server (`server.ts`) enables server-side RSS zero-quota upload scanning and scheduled runs:
 
 - **Build command:** `npm install && npm run build`
-- **Start command:** `NODE_ENV=production npm start` (or use the included `Dockerfile`)
-- **Environment variables:**
-  - `NODE_ENV=production`
-  - `PORT=3000` (or platform-injected `PORT`)
+- **Start command:** `NODE_ENV=production npm start` (or deploy with the included `Dockerfile`)
+- **Health check:** `GET /api/health`
 
-### 3. Allow Your Deployed Domain in Firebase & Google OAuth
+## Required Post-Deploy Step: Allow Your Domain for Google Sign-In
 
-After deploying, Google Sign-In (`signInWithPopup`) will only work on your live URL once you whitelist the domain:
+Google Sign-In (`signInWithPopup`) only works on authorized domains:
 
-1. **Firebase Console** → **Authentication** → **Settings** → **Authorized domains** → Add your deployed hostname (e.g., `your-app.onrender.com`).
-2. **Google Cloud Console** → **APIs & Services** → **Credentials** → open your OAuth 2.0 Client ID (`oAuthClientId` in `firebase-applet-config.json`) → add `https://<your-deployed-domain>` to **Authorized JavaScript origins**.
+1. **Firebase Console** → **Authentication** → **Settings** → **Authorized domains** → add your live hostname (for GitHub Pages: `<your-username>.github.io`).
+2. **Google Cloud Console** → **APIs & Services** → **Credentials** → open the OAuth 2.0 Client ID (`oAuthClientId` in `firebase-applet-config.json`) → add `https://<your-username>.github.io` (or your custom `https://...` domain) to **Authorized JavaScript origins**.
 
-### 4. Deploy Firestore Security Rules (if modified)
+## Deploy Firestore Security Rules (if modified)
 
 ```bash
 npx eslint firestore.rules

@@ -12,6 +12,11 @@ import {
   ThumbsUp,
 } from 'lucide-react';
 import { addVideoToPlaylistApi, fetchNotifications } from '../lib/api';
+import {
+  estimateAddNotificationVideoCost,
+  estimateFetchNotificationsCost,
+  type ApiCostEstimate,
+} from '../lib/apiCost';
 import type {
   NotificationsPayload,
   YouTubeNotificationItem,
@@ -31,6 +36,7 @@ type NotificationFilter =
 interface NotificationsViewProps {
   playlists: YouTubePlaylistSummary[];
   defaultTargetPlaylistId: string;
+  onConfirmApiCost: (estimate: ApiCostEstimate) => Promise<boolean>;
   onWatchVideo: (video: YouTubeVideoItem) => void;
   onAddedToPlaylist: () => void;
   onError: (err: unknown) => void;
@@ -50,6 +56,7 @@ const FILTER_TABS: Array<{ id: NotificationFilter; label: string }> = [
 export function NotificationsView({
   playlists,
   defaultTargetPlaylistId,
+  onConfirmApiCost,
   onWatchVideo,
   onAddedToPlaylist,
   onError,
@@ -67,6 +74,9 @@ export function NotificationsView({
   }, [playlists, targetPlaylistId]);
 
   const loadNotifications = async (refresh = false) => {
+    const confirmed = await onConfirmApiCost(estimateFetchNotificationsCost(refresh));
+    if (!confirmed) return;
+
     setIsLoading(true);
     try {
       const data = await fetchNotifications(refresh);
@@ -79,7 +89,9 @@ export function NotificationsView({
   };
 
   useEffect(() => {
-    void loadNotifications(false);
+    if (!payload) {
+      void loadNotifications(false);
+    }
   }, []);
 
   const items = payload?.items || [];
@@ -112,6 +124,12 @@ export function NotificationsView({
 
   const handleAddToPlaylist = async (item: YouTubeNotificationItem) => {
     if (!item.videoId || !effectivePlaylistId) return;
+    const targetPl = playlists.find((p) => p.id === effectivePlaylistId);
+    const confirmed = await onConfirmApiCost(
+      estimateAddNotificationVideoCost(targetPl, item.videoTitle || item.title)
+    );
+    if (!confirmed) return;
+
     setAddingId(item.id);
     try {
       await addVideoToPlaylistApi(effectivePlaylistId, item.videoId, {
@@ -119,7 +137,7 @@ export function NotificationsView({
         channelTitle: item.channelTitle,
         thumbnailUrl: item.thumbnailUrl,
       });
-      const plTitle = playlists.find((p) => p.id === effectivePlaylistId)?.title || 'playlist';
+      const plTitle = targetPl?.title || 'playlist';
       onSuccess(`Added "${item.title}" to "${plTitle}".`);
       onAddedToPlaylist();
     } catch (err) {
@@ -265,6 +283,27 @@ export function NotificationsView({
             {payload?.notes.lovedUnsupportedReason ||
               'YouTube Data API v3 does not expose creator comment hearts ("Loved" notifications) or the private YouTube bell inbox to third-party apps.'}
           </p>
+        </div>
+      ) : !payload ? (
+        <div className="rounded-xl border border-slate-200 bg-white px-6 py-16 text-center">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-slate-100 text-slate-500">
+            <Bell className="h-6 w-6" />
+          </div>
+          <h2 className="mt-4 font-display text-lg font-semibold text-slate-900">
+            Load YouTube Activity &amp; Notifications
+          </h2>
+          <p className="mx-auto mt-1.5 max-w-md text-sm text-slate-600">
+            Fetching likes, comments, live streams, and premieres uses ~5–18 YouTube API units.
+          </p>
+          <button
+            type="button"
+            onClick={() => void loadNotifications(false)}
+            disabled={isLoading}
+            className="mt-4 inline-flex h-10 items-center gap-2 rounded-lg bg-red-600 px-4 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+          >
+            <RefreshCw className="h-4 w-4" />
+            Load Notifications (~5–18 API units)
+          </button>
         </div>
       ) : filteredItems.length === 0 ? (
         <div className="rounded-xl border border-slate-200 bg-white px-6 py-16 text-center">

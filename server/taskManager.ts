@@ -16,6 +16,10 @@ import {
 import type {
   AutomationConfig,
   BackgroundJob,
+  BellBackfillApplyResult,
+  BellBackfillCandidateVideo,
+  BellBackfillCheckPayload,
+  BellBackfillFilters,
   JobType,
   NotificationsPayload,
   PersistedPlaylistSnapshot,
@@ -35,6 +39,7 @@ import {
   deletePlaylistById,
   deletePlaylistItemById,
   fetchRecentUploadsForChannel,
+  fetchVideoDetailsBatch,
   fetchYouTubeNotifications,
   formatDateForTimezone,
   formatYYYYMMDD,
@@ -81,6 +86,8 @@ const DEFAULT_CONFIG: AutomationConfig = {
   excludedChannelIds: [],
   lastScheduledRunDate: null,
   pinnedPlaylistIds: [],
+  hiddenVideoIds: [],
+  watchedVideoIds: [],
 };
 
 const userConfigs = new Map<string, AutomationConfig>();
@@ -117,6 +124,7 @@ function toPlaylistSummary(pl: LocalPlaylistRecord): YouTubePlaylistSummary {
     thumbnailUrl: pl.items[0]?.thumbnailUrl || '',
     isDailyGenerated: pl.isDailyGenerated,
     storageSource: 'local',
+    itemsLoaded: true,
   };
 }
 
@@ -186,12 +194,13 @@ export function listCachedYouTubePlaylistSummaries(userId: string): YouTubePlayl
     id: pl.id,
     title: pl.title,
     description: pl.description,
-    itemCount: pl.itemsLoaded ? pl.items.length : (pl.itemCount ?? pl.items.length),
+    itemCount: Math.max(pl.itemCount ?? 0, pl.items?.length ?? 0),
     privacyStatus: pl.privacyStatus,
     publishedAt: pl.publishedAt,
     thumbnailUrl: pl.thumbnailUrl || pl.items[0]?.thumbnailUrl || '',
     isDailyGenerated: pl.isDailyGenerated,
     storageSource: 'youtube' as const,
+    itemsLoaded: pl.itemsLoaded,
   }));
 }
 
@@ -206,14 +215,19 @@ export async function getYouTubePlaylistItemsWithCache(
   const cachedRecord = cachedIndex >= 0 ? cachedList[cachedIndex] : undefined;
 
   let rawItems: YouTubeVideoItem[] | null = null;
-  if (!forceRefresh && cachedRecord && cachedRecord.itemsLoaded) {
+  const isComplete =
+    cachedRecord &&
+    cachedRecord.itemsLoaded &&
+    (cachedRecord.items.length > 0 || (cachedRecord.itemCount ?? 0) === 0);
+
+  if (!forceRefresh && isComplete) {
     rawItems = cachedRecord.items;
   } else {
     rawItems = await listPlaylistItems(token, playlistId);
     if (cachedRecord) {
       cachedList[cachedIndex] = {
         ...cachedRecord,
-        itemCount: rawItems.length,
+        itemCount: Math.max(cachedRecord.itemCount ?? 0, rawItems.length),
         itemsLoaded: true,
         items: rawItems,
         thumbnailUrl: cachedRecord.thumbnailUrl || rawItems[0]?.thumbnailUrl || '',
@@ -454,7 +468,7 @@ export async function patchMembershipRefreshPlaylist(
   if (!existing) return;
 
   try {
-    const items = await listPlaylistItems(token, playlist.id, 4);
+    const items = await listPlaylistItems(token, playlist.id);
     const presentIds = new Set(items.map((item) => item.videoId));
 
     // Remove stale entries for this playlist if the video is no longer in it
@@ -516,6 +530,12 @@ export function getUserConfig(userId: string): AutomationConfig {
     pinnedPlaylistIds: Array.isArray(persisted?.pinnedPlaylistIds)
       ? persisted.pinnedPlaylistIds
       : [],
+    hiddenVideoIds: Array.isArray(persisted?.hiddenVideoIds)
+      ? persisted.hiddenVideoIds
+      : [],
+    watchedVideoIds: Array.isArray(persisted?.watchedVideoIds)
+      ? persisted.watchedVideoIds
+      : [],
   };
   userConfigs.set(userId, initial);
   return initial;
@@ -541,10 +561,37 @@ export function updateUserConfig(
     pinnedPlaylistIds: Array.isArray(patch.pinnedPlaylistIds)
       ? patch.pinnedPlaylistIds
       : current.pinnedPlaylistIds,
+    hiddenVideoIds: Array.isArray(patch.hiddenVideoIds)
+      ? patch.hiddenVideoIds
+      : current.hiddenVideoIds,
+    watchedVideoIds: Array.isArray(patch.watchedVideoIds)
+      ? patch.watchedVideoIds
+      : current.watchedVideoIds,
   };
   userConfigs.set(userId, next);
   saveUserConfigState(userId, next);
   return next;
+}
+
+function recordWatchedVideosIfArchive(
+  userId: string,
+  targetPlaylistId: string,
+  targetPlaylistTitle: string,
+  videoIds: string[]
+): void {
+  if (videoIds.length === 0) return;
+  const config = getUserConfig(userId);
+  const watchedTitle = (config.targetWatchedPlaylistTitle || 'Watched Archive').trim().toLowerCase();
+  const titleLower = targetPlaylistTitle.trim().toLowerCase();
+  const isArchive =
+    (config.targetWatchedPlaylistId && targetPlaylistId === config.targetWatchedPlaylistId) ||
+    titleLower === watchedTitle ||
+    titleLower === 'watched archive';
+  if (!isArchive) return;
+
+  const existing = config.watchedVideoIds || [];
+  const mergedSet = new Set([...videoIds, ...existing]);
+  updateUserConfig(userId, { watchedVideoIds: [...mergedSet].slice(0, 1000) });
 }
 
 export function registerActiveSession(session: VerifiedUserSession): void {
@@ -1385,6 +1432,12 @@ async function executeMoveVideosJob(
       }
 
       saveUserLocalPlaylists(job.userId, localList);
+      recordWatchedVideosIfArchive(
+        job.userId,
+        targetPlaylist.id,
+        targetPlaylist.title,
+        payload.items.map((item) => item.videoId)
+      );
 
       job.status = 'completed';
       job.completedAt = new Date().toISOString();
@@ -1503,6 +1556,12 @@ async function executeMoveVideosJob(
         title: sourcePlaylist.title,
       });
     }
+    recordWatchedVideosIfArchive(
+      job.userId,
+      targetPlaylist.id,
+      targetPlaylist.title,
+      payload.items.map((item) => item.videoId)
+    );
     job.summary = {
       videosMoved: movedCount,
       duplicatesSkipped: skippedDupes,
@@ -2064,10 +2123,10 @@ async function refreshCachedYouTubePlaylistItems(
   pl: YouTubePlaylistSummary
 ): Promise<void> {
   try {
-    const items = await listPlaylistItems(token, pl.id, 6);
+    const items = await listPlaylistItems(token, pl.id);
     upsertCachedYouTubePlaylistSummary(
       userId,
-      { ...pl, itemCount: items.length },
+      { ...pl, itemCount: Math.max(pl.itemCount, items.length) },
       items
     );
   } catch {
@@ -2094,11 +2153,14 @@ export async function syncYouTubeDataPreview(
 
     await runWithConcurrency(liveYtPlaylists, 4, async (pl) => {
       let items: YouTubeVideoItem[] = [];
-      if (pl.itemCount > 0) {
+      let itemsLoaded = pl.itemCount === 0;
+      if (pl.itemCount > 0 && pl.itemCount <= 500) {
         try {
-          items = await listPlaylistItems(token, pl.id, 6);
+          items = await listPlaylistItems(token, pl.id);
+          itemsLoaded = true;
         } catch {
           items = [];
+          itemsLoaded = false;
         }
       }
       videosImported += items.length;
@@ -2110,8 +2172,8 @@ export async function syncYouTubeDataPreview(
         publishedAt: pl.publishedAt || new Date().toISOString(),
         thumbnailUrl: pl.thumbnailUrl || items[0]?.thumbnailUrl || '',
         isDailyGenerated: pl.isDailyGenerated,
-        itemCount: items.length || pl.itemCount,
-        itemsLoaded: true,
+        itemCount: Math.max(pl.itemCount, items.length),
+        itemsLoaded,
         items,
       });
     });
@@ -2137,7 +2199,7 @@ export async function syncYouTubeDataPreview(
         newPlaylists: importedRecords.map((p) => ({
           id: p.id,
           title: p.title,
-          itemCount: p.items.length,
+          itemCount: p.itemCount ?? p.items.length,
         })),
         updatedPlaylists: [],
         removedPlaylists: [],
@@ -2175,12 +2237,11 @@ export async function syncYouTubeDataPreview(
     if (!prev) {
       newPlaylists.push({ id: live.id, title: live.title, itemCount: live.itemCount });
     } else {
-      const prevCount = prev.itemsLoaded ? prev.items.length : (prev.itemCount ?? prev.items.length);
+      const prevCount = Math.max(prev.itemCount ?? 0, prev.items.length);
       const countChanged = prevCount !== live.itemCount;
       const metaChanged =
         prev.title !== live.title || prev.privacyStatus !== live.privacyStatus;
-      const needsItemsLoaded = !prev.itemsLoaded && live.itemCount > 0;
-      if (countChanged || metaChanged || needsItemsLoaded) {
+      if (countChanged || metaChanged) {
         updatedPlaylists.push({
           id: live.id,
           title: live.title,
@@ -2217,11 +2278,15 @@ export async function syncYouTubeDataPreview(
       };
     });
 
-  // 1 list call for apply + 1 playlistItems.list per non-empty new/updated playlist
+  // 1 list call per 50 playlists + 1 playlistItems.list per 50 items for eagerly synced (<=500) playlists
   const pullPlaylistReads =
-    1 +
-    newPlaylists.filter((p) => p.itemCount > 0).length +
-    updatedPlaylists.filter((p) => p.newCount > 0).length;
+    Math.max(1, Math.ceil(liveYtPlaylists.length / 50)) +
+    newPlaylists
+      .filter((p) => p.itemCount > 0 && p.itemCount <= 500)
+      .reduce((acc, p) => acc + Math.max(1, Math.ceil(p.itemCount / 50)), 0) +
+    updatedPlaylists
+      .filter((p) => p.newCount > 0 && p.newCount <= 500)
+      .reduce((acc, p) => acc + Math.max(1, Math.ceil(p.newCount / 50)), 0);
 
   const hasChanges =
     newPlaylists.length > 0 ||
@@ -2279,12 +2344,11 @@ export async function applyYouTubeSync(
       playlistsImported += 1;
       toFetchItems.push(live);
     } else {
-      const prevCount = prev.itemsLoaded ? prev.items.length : (prev.itemCount ?? prev.items.length);
+      const prevCount = Math.max(prev.itemCount ?? 0, prev.items.length);
       const changed =
         prevCount !== live.itemCount ||
         prev.title !== live.title ||
-        prev.privacyStatus !== live.privacyStatus ||
-        (!prev.itemsLoaded && live.itemCount > 0);
+        prev.privacyStatus !== live.privacyStatus;
       if (changed) {
         playlistsUpdated += 1;
         toFetchItems.push(live);
@@ -2295,13 +2359,21 @@ export async function applyYouTubeSync(
   }
 
   await runWithConcurrency(toFetchItems, 4, async (pl) => {
+    const prevRecord = cachedMap.get(pl.id);
+    const prevItems = prevRecord?.items || [];
     let items: YouTubeVideoItem[] = [];
-    if (pl.itemCount > 0) {
+    let itemsLoaded = pl.itemCount === 0;
+    if (pl.itemCount > 0 && pl.itemCount <= 500) {
       try {
-        items = await listPlaylistItems(token, pl.id, 6);
+        items = await listPlaylistItems(token, pl.id);
+        itemsLoaded = true;
       } catch {
-        items = cachedMap.get(pl.id)?.items || [];
+        items = prevItems;
+        itemsLoaded = Boolean(prevRecord?.itemsLoaded && prevItems.length > 0);
       }
+    } else if (pl.itemCount > 500) {
+      items = prevItems;
+      itemsLoaded = false;
     }
     videosImported += items.length;
     nextRecords.push({
@@ -2312,8 +2384,8 @@ export async function applyYouTubeSync(
       publishedAt: pl.publishedAt || new Date().toISOString(),
       thumbnailUrl: pl.thumbnailUrl || items[0]?.thumbnailUrl || '',
       isDailyGenerated: pl.isDailyGenerated,
-      itemCount: items.length || pl.itemCount,
-      itemsLoaded: true,
+      itemCount: Math.max(pl.itemCount, items.length),
+      itemsLoaded,
       items,
     });
   });
@@ -2336,7 +2408,7 @@ export async function applyYouTubeSync(
         );
         liveYtPlaylists.unshift(ytPl);
       }
-      const existingItems = await listPlaylistItems(token, ytPl.id, 6);
+      const existingItems = await listPlaylistItems(token, ytPl.id);
       const existingSet = new Set(existingItems.map((i) => i.videoId));
       const toInsert = localPl.items.filter((v) => !existingSet.has(v.videoId));
 
@@ -2344,7 +2416,7 @@ export async function applyYouTubeSync(
         await insertVideoIntoPlaylist(token, ytPl.id, item.videoId);
       }
 
-      const refreshedItems = await listPlaylistItems(token, ytPl.id, 6);
+      const refreshedItems = await listPlaylistItems(token, ytPl.id);
       const existingIdx = nextRecords.findIndex((r) => r.id === ytPl!.id);
       const updatedRecord: CachedYouTubePlaylistRecord = {
         id: ytPl.id,
@@ -2404,6 +2476,7 @@ export function getFullStateSnapshot(userId: string): {
     thumbnailUrl: p.items[0]?.thumbnailUrl || '',
     isDailyGenerated: p.isDailyGenerated,
     storageSource: 'local' as const,
+    itemCount: p.items.length,
     items: p.items,
   }));
   const yt = getUserCachedYouTubePlaylists(userId).map((p) => ({
@@ -2415,6 +2488,7 @@ export function getFullStateSnapshot(userId: string): {
     thumbnailUrl: p.thumbnailUrl || p.items[0]?.thumbnailUrl || '',
     isDailyGenerated: p.isDailyGenerated,
     storageSource: 'youtube' as const,
+    itemCount: Math.max(p.itemCount ?? 0, p.items?.length ?? 0),
     items: p.items,
   }));
   return {
@@ -2450,6 +2524,11 @@ export function hydrateStateFromSnapshot(
           items: Array.isArray(p.items) ? p.items : [],
         });
       } else {
+        const realCount = Math.max(
+          typeof p.itemCount === 'number' && p.itemCount >= 0 ? p.itemCount : 0,
+          Array.isArray(p.items) ? p.items.length : 0
+        );
+        const hasAllItems = Array.isArray(p.items) && (p.items.length >= realCount || realCount === 0);
         ytRecords.push({
           id: p.id,
           title: p.title,
@@ -2458,8 +2537,8 @@ export function hydrateStateFromSnapshot(
           publishedAt: p.publishedAt || new Date().toISOString(),
           thumbnailUrl: p.thumbnailUrl || p.items?.[0]?.thumbnailUrl || '',
           isDailyGenerated: Boolean(p.isDailyGenerated),
-          itemCount: Array.isArray(p.items) ? p.items.length : 0,
-          itemsLoaded: true,
+          itemCount: realCount,
+          itemsLoaded: hasAllItems,
           items: Array.isArray(p.items) ? p.items : [],
         });
       }
@@ -2469,5 +2548,566 @@ export function hydrateStateFromSnapshot(
     invalidateMembershipCache(userId);
   }
 }
+
+function getBellChannelsForBackfill(
+  userId: string,
+  config: AutomationConfig
+): YouTubeSubscriptionChannel[] {
+  if (!Array.isArray(config.bellChannelIds) || config.bellChannelIds.length === 0) {
+    throw new Error(
+      'No notification-bell channels selected yet. Open Automation -> Notification Bell Channels and add or check your bell channels first.'
+    );
+  }
+  const savedMetaMap = new Map((config.bellChannels || []).map((c) => [c.channelId, c]));
+  const cachedSubs = subscriptionsCache.get(userId)?.channels || [];
+  const subMap = new Map(cachedSubs.map((c) => [c.channelId, c]));
+
+  return config.bellChannelIds.map(
+    (id) =>
+      savedMetaMap.get(id) ||
+      subMap.get(id) || {
+        channelId: id,
+        title: id,
+        description: '',
+        thumbnailUrl: '',
+      }
+  );
+}
+
+async function collectVideoIdsForPlaylistId(
+  userId: string,
+  token: string,
+  pid: string
+): Promise<string[]> {
+  if (pid.startsWith('loc_') || pid.startsWith('local_')) {
+    const localPl = ensureLocalPlaylistsSeeded(userId).find((p) => p.id === pid);
+    return localPl ? localPl.items.map((i) => i.videoId) : [];
+  }
+  const cached = getUserCachedYouTubePlaylists(userId).find((p) => p.id === pid);
+  if (cached && cached.itemsLoaded) {
+    return cached.items.map((i) => i.videoId);
+  }
+  const items = await getYouTubePlaylistItemsWithCache(userId, token, pid, false);
+  return items.map((i) => i.videoId);
+}
+
+function parseKeywordsList(raw?: string): string[] {
+  if (!raw || typeof raw !== 'string') return [];
+  return raw
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s.length > 0);
+}
+
+export async function checkPlaylistBellBackfill(
+  userId: string,
+  token: string,
+  playlistId: string,
+  days: number,
+  filters: BellBackfillFilters = {}
+): Promise<BellBackfillCheckPayload> {
+  const safeDays = Math.max(1, Math.min(365, Math.round(days)));
+  const config = getUserConfig(userId);
+  const allBellChannels = getBellChannelsForBackfill(userId, config);
+  const channelSubsetSet =
+    Array.isArray(filters.channelIds) && filters.channelIds.length > 0
+      ? new Set(filters.channelIds)
+      : null;
+  const bellChannels = channelSubsetSet
+    ? allBellChannels.filter((c) => channelSubsetSet.has(c.channelId))
+    : allBellChannels;
+  if (bellChannels.length === 0) {
+    throw new Error('Select at least one Notification Bell channel to scan.');
+  }
+
+  const quotaBefore = getQuotaUsage(userId).estimatedUnitsUsed;
+
+  const isLocal = playlistId.startsWith('loc_') || playlistId.startsWith('local_');
+  let playlistTitle = '';
+  let existingVideoIds = new Set<string>();
+  let willCreateYouTubePlaylist = false;
+  let youtubeTargetPlaylistId: string | null = null;
+
+  if (isLocal) {
+    const localList = ensureLocalPlaylistsSeeded(userId);
+    const localPl = localList.find((p) => p.id === playlistId);
+    if (!localPl) {
+      throw new Error('Selected local playlist could not be found.');
+    }
+    playlistTitle = localPl.title;
+    existingVideoIds = new Set(localPl.items.map((i) => i.videoId));
+
+    const cachedYt = getUserCachedYouTubePlaylists(userId);
+    const matchingYt = cachedYt.find((y) => y.title === localPl.title);
+    if (matchingYt) {
+      youtubeTargetPlaylistId = matchingYt.id;
+      willCreateYouTubePlaylist = false;
+    } else {
+      willCreateYouTubePlaylist = true;
+    }
+  } else {
+    const cachedYt = [...getUserCachedYouTubePlaylists(userId)];
+    let ytMeta = cachedYt.find((p) => p.id === playlistId);
+    if (!ytMeta) {
+      const liveAll = await listMyPlaylists(token);
+      const found = liveAll.find((p) => p.id === playlistId);
+      if (!found) {
+        throw new Error('Selected YouTube playlist could not be found.');
+      }
+      ytMeta = {
+        id: found.id,
+        title: found.title,
+        description: found.description,
+        privacyStatus: (found.privacyStatus as PlaylistPrivacy) || 'private',
+        publishedAt: found.publishedAt || new Date().toISOString(),
+        thumbnailUrl: found.thumbnailUrl,
+        isDailyGenerated: found.isDailyGenerated,
+        itemCount: found.itemCount,
+        itemsLoaded: false,
+        items: [],
+      };
+    }
+
+    playlistTitle = ytMeta.title;
+    youtubeTargetPlaylistId = ytMeta.id;
+    const liveItems = await listPlaylistItems(token, playlistId);
+    existingVideoIds = new Set(liveItems.map((i) => i.videoId));
+
+    upsertCachedYouTubePlaylistSummary(
+      userId,
+      {
+        id: ytMeta.id,
+        title: ytMeta.title,
+        description: ytMeta.description,
+        itemCount: liveItems.length,
+        privacyStatus: ytMeta.privacyStatus,
+        publishedAt: ytMeta.publishedAt,
+        thumbnailUrl: ytMeta.thumbnailUrl || liveItems[0]?.thumbnailUrl || '',
+        isDailyGenerated: ytMeta.isDailyGenerated,
+        storageSource: 'youtube',
+      },
+      liveItems
+    );
+  }
+
+  // Gather Watched video IDs (Watched Archive playlist + watchedVideoIds config list)
+  const excludeWatched = filters.excludeWatched !== false;
+  const watchedSet = new Set<string>();
+  let watchedPlaylistTitle: string | null = null;
+  if (excludeWatched) {
+    for (const vid of config.watchedVideoIds || []) {
+      watchedSet.add(vid);
+    }
+    const localAll = ensureLocalPlaylistsSeeded(userId);
+    const ytAll = getUserCachedYouTubePlaylists(userId);
+    const targetWatchedTitleLower = (config.targetWatchedPlaylistTitle || 'Watched Archive')
+      .trim()
+      .toLowerCase();
+
+    const watchedPlaylistIds = new Set<string>();
+    if (config.targetWatchedPlaylistId && config.targetWatchedPlaylistId !== playlistId) {
+      watchedPlaylistIds.add(config.targetWatchedPlaylistId);
+    }
+    for (const lp of localAll) {
+      const t = lp.title.trim().toLowerCase();
+      if (lp.id !== playlistId && (t === targetWatchedTitleLower || t === 'watched archive')) {
+        watchedPlaylistIds.add(lp.id);
+        if (!watchedPlaylistTitle) watchedPlaylistTitle = lp.title;
+      }
+    }
+    for (const yp of ytAll) {
+      const t = yp.title.trim().toLowerCase();
+      if (yp.id !== playlistId && (t === targetWatchedTitleLower || t === 'watched archive')) {
+        watchedPlaylistIds.add(yp.id);
+        if (!watchedPlaylistTitle) watchedPlaylistTitle = yp.title;
+      }
+    }
+
+    for (const wpid of watchedPlaylistIds) {
+      try {
+        const ids = await collectVideoIdsForPlaylistId(userId, token, wpid);
+        for (const vid of ids) watchedSet.add(vid);
+      } catch {
+        // Ignore unavailable watched playlist
+      }
+    }
+  }
+
+  // Gather video IDs from other selected playlists to exclude
+  const excludePlaylistIds = Array.isArray(filters.excludePlaylistIds)
+    ? [...new Set(filters.excludePlaylistIds)].filter((id) => id && id !== playlistId)
+    : [];
+  const otherPlaylistsSet = new Set<string>();
+  for (const epid of excludePlaylistIds) {
+    try {
+      const ids = await collectVideoIdsForPlaylistId(userId, token, epid);
+      for (const vid of ids) otherPlaylistsSet.add(vid);
+    } catch {
+      // Ignore unavailable playlist
+    }
+  }
+
+  const excludeHidden = filters.excludeHidden !== false;
+  const hiddenSet = new Set<string>(excludeHidden ? config.hiddenVideoIds || [] : []);
+
+  const cutoffMs = Date.now() - safeDays * 86_400_000;
+  const cutoffIso = new Date(cutoffMs).toISOString();
+  let fatalErr: Error | null = null;
+
+  const perChannel = await runWithConcurrency(bellChannels, 6, async (ch) => {
+    if (fatalErr) return [];
+    try {
+      const uploads = await fetchRecentUploadsForChannel(token, ch, cutoffIso, 2500, {
+        maxPages: 50,
+      });
+      return uploads.map((u) => ({ ...u, channelId: ch.channelId }));
+    } catch (err) {
+      if (isFatalApiError(err)) {
+        fatalErr = err instanceof Error ? err : new Error(String(err));
+        return [];
+      }
+      return [];
+    }
+  });
+
+  if (fatalErr) {
+    throw fatalErr;
+  }
+
+  const foundMap = new Map<string, BellBackfillCandidateVideo>();
+  for (const group of perChannel) {
+    for (const vid of group) {
+      const pubMs = Date.parse(vid.publishedAt);
+      if (Number.isNaN(pubMs) || pubMs < cutoffMs) continue;
+      if (!foundMap.has(vid.videoId)) {
+        foundMap.set(vid.videoId, {
+          videoId: vid.videoId,
+          title: vid.title,
+          channelId: vid.channelId,
+          channelTitle: vid.channelTitle,
+          publishedAt: vid.publishedAt,
+          thumbnailUrl: `https://i.ytimg.com/vi/${vid.videoId}/hqdefault.jpg`,
+        });
+      }
+    }
+  }
+
+  const allInWindow = [...foundMap.values()].sort(
+    (a, b) => Date.parse(b.publishedAt) - Date.parse(a.publishedAt)
+  );
+
+  const includeTerms = parseKeywordsList(filters.includeKeywords);
+  const excludeTerms = parseKeywordsList(filters.excludeKeywords);
+
+  let alreadyInPlaylistCount = 0;
+  let excludedByWatchedCount = 0;
+  let excludedByOtherPlaylistsCount = 0;
+  let excludedByHiddenCount = 0;
+  let excludedByFiltersCount = 0;
+
+  const preDetailCandidates: BellBackfillCandidateVideo[] = [];
+  for (const v of allInWindow) {
+    if (existingVideoIds.has(v.videoId)) {
+      alreadyInPlaylistCount += 1;
+      continue;
+    }
+    if (excludeWatched && watchedSet.has(v.videoId)) {
+      excludedByWatchedCount += 1;
+      continue;
+    }
+    if (otherPlaylistsSet.has(v.videoId)) {
+      excludedByOtherPlaylistsCount += 1;
+      continue;
+    }
+    if (excludeHidden && hiddenSet.has(v.videoId)) {
+      excludedByHiddenCount += 1;
+      continue;
+    }
+
+    const haystack = `${v.title} ${v.channelTitle}`.toLowerCase();
+    if (includeTerms.length > 0 && !includeTerms.some((term) => haystack.includes(term))) {
+      excludedByFiltersCount += 1;
+      continue;
+    }
+    if (excludeTerms.length > 0 && excludeTerms.some((term) => haystack.includes(term))) {
+      excludedByFiltersCount += 1;
+      continue;
+    }
+    preDetailCandidates.push(v);
+  }
+
+  const excludeShorts = Boolean(filters.excludeShorts);
+  const excludeLivestreams = Boolean(filters.excludeLivestreams);
+  const minDurationSec =
+    typeof filters.minDurationMin === 'number' &&
+    Number.isFinite(filters.minDurationMin) &&
+    filters.minDurationMin > 0
+      ? Math.round(filters.minDurationMin * 60)
+      : null;
+  const maxDurationSec =
+    typeof filters.maxDurationMin === 'number' &&
+    Number.isFinite(filters.maxDurationMin) &&
+    filters.maxDurationMin > 0
+      ? Math.round(filters.maxDurationMin * 60)
+      : null;
+  const needsVideoDetails =
+    Boolean(filters.includeVideoDetails) ||
+    excludeShorts ||
+    excludeLivestreams ||
+    minDurationSec !== null ||
+    maxDurationSec !== null;
+
+  let videosToInput = preDetailCandidates;
+  if (needsVideoDetails && preDetailCandidates.length > 0) {
+    const detailsMap = await fetchVideoDetailsBatch(
+      token,
+      preDetailCandidates.map((v) => v.videoId)
+    );
+    const filtered: BellBackfillCandidateVideo[] = [];
+    for (const v of preDetailCandidates) {
+      const meta = detailsMap.get(v.videoId);
+      const durationSeconds = meta?.durationSeconds;
+      const liveBroadcastContent = meta?.liveBroadcastContent;
+      const enriched: BellBackfillCandidateVideo = {
+        ...v,
+        ...(durationSeconds !== undefined ? { durationSeconds } : {}),
+        ...(liveBroadcastContent ? { liveBroadcastContent } : {}),
+      };
+
+      const isShortByTag = /#shorts?\b/i.test(v.title);
+      const isShortByDuration = durationSeconds !== undefined && durationSeconds > 0 && durationSeconds <= 61;
+      if (excludeShorts && (isShortByTag || isShortByDuration)) {
+        excludedByFiltersCount += 1;
+        continue;
+      }
+      if (
+        excludeLivestreams &&
+        (liveBroadcastContent === 'live' || liveBroadcastContent === 'upcoming')
+      ) {
+        excludedByFiltersCount += 1;
+        continue;
+      }
+      if (
+        minDurationSec !== null &&
+        durationSeconds !== undefined &&
+        durationSeconds < minDurationSec
+      ) {
+        excludedByFiltersCount += 1;
+        continue;
+      }
+      if (
+        maxDurationSec !== null &&
+        durationSeconds !== undefined &&
+        durationSeconds > maxDurationSec
+      ) {
+        excludedByFiltersCount += 1;
+        continue;
+      }
+      filtered.push(enriched);
+    }
+    videosToInput = filtered;
+  }
+
+  const quotaAfter = getQuotaUsage(userId);
+  const checkApiUnitsUsed = Math.max(0, quotaAfter.estimatedUnitsUsed - quotaBefore);
+
+  const estimatedPushApiUnits =
+    videosToInput.length === 0
+      ? 0
+      : videosToInput.length * 50 + (willCreateYouTubePlaylist ? 50 : 0) + (isLocal ? 2 : 1);
+
+  return {
+    playlistId,
+    playlistTitle,
+    playlistStorageSource: isLocal ? 'local' : 'youtube',
+    days: safeDays,
+    cutoffIso,
+    bellChannelCount: allBellChannels.length,
+    channelsScanned: bellChannels.length,
+    existingVideoCount: existingVideoIds.size,
+    totalFoundInWindow: allInWindow.length,
+    alreadyInPlaylistCount,
+    excludedByWatchedCount,
+    excludedByOtherPlaylistsCount,
+    excludedByHiddenCount,
+    excludedByFiltersCount,
+    watchedPlaylistTitle,
+    videosToInput,
+    checkApiUnitsUsed,
+    willCreateYouTubePlaylist,
+    youtubeTargetPlaylistId,
+    estimatedPushApiUnits,
+    quotaUsage: quotaAfter,
+  };
+}
+
+export async function applyPlaylistBellBackfill(
+  userId: string,
+  token: string,
+  playlistId: string,
+  mode: StorageMode,
+  videos: BellBackfillCandidateVideo[]
+): Promise<BellBackfillApplyResult> {
+  const uniqueMap = new Map<string, BellBackfillCandidateVideo>();
+  for (const v of videos) {
+    if (!uniqueMap.has(v.videoId)) {
+      uniqueMap.set(v.videoId, v);
+    }
+  }
+  const uniqueVideos = [...uniqueMap.values()];
+  const quotaBefore = getQuotaUsage(userId).estimatedUnitsUsed;
+  const config = getUserConfig(userId);
+  const isLocalSource = playlistId.startsWith('loc_') || playlistId.startsWith('local_');
+
+  if (mode === 'local') {
+    if (!isLocalSource) {
+      throw new Error('Local input mode can only write to a Local Queue playlist.');
+    }
+    const localList = [...ensureLocalPlaylistsSeeded(userId)];
+    const targetLocal = localList.find((p) => p.id === playlistId);
+    if (!targetLocal) {
+      throw new Error('Selected local playlist could not be found.');
+    }
+
+    const existingIds = new Set(targetLocal.items.map((i) => i.videoId));
+    const nowIso = new Date().toISOString();
+    let videosAdded = 0;
+
+    for (const v of uniqueVideos) {
+      if (existingIds.has(v.videoId)) continue;
+      existingIds.add(v.videoId);
+      targetLocal.items.push({
+        playlistItemId: makeLocalId('litem'),
+        videoId: v.videoId,
+        title: v.title,
+        channelTitle: v.channelTitle,
+        channelId: v.channelId || '',
+        publishedAt: v.publishedAt || nowIso,
+        addedAt: nowIso,
+        thumbnailUrl: v.thumbnailUrl || `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`,
+        position: targetLocal.items.length,
+      });
+      videosAdded += 1;
+    }
+
+    targetLocal.items.forEach((item, idx) => {
+      item.position = idx;
+    });
+    saveUserLocalPlaylists(userId, localList);
+
+    return {
+      mode: 'local',
+      targetPlaylistId: targetLocal.id,
+      targetPlaylistTitle: targetLocal.title,
+      videosAdded,
+      duplicatesSkipped: uniqueVideos.length - videosAdded,
+      createdYouTubePlaylist: false,
+      apiUnitsUsed: 0,
+      quotaUsage: getQuotaUsage(userId),
+    };
+  }
+
+  // mode === 'youtube'
+  let ytPlaylist: YouTubePlaylistSummary | undefined;
+  let createdYouTubePlaylist = false;
+
+  if (isLocalSource) {
+    const localList = [...ensureLocalPlaylistsSeeded(userId)];
+    const localPl = localList.find((p) => p.id === playlistId);
+    if (!localPl) {
+      throw new Error('Selected local playlist could not be found.');
+    }
+
+    // Keep the local playlist updated with the selected missing videos as well
+    const localExisting = new Set(localPl.items.map((i) => i.videoId));
+    const nowIso = new Date().toISOString();
+    for (const v of uniqueVideos) {
+      if (localExisting.has(v.videoId)) continue;
+      localExisting.add(v.videoId);
+      localPl.items.push({
+        playlistItemId: makeLocalId('litem'),
+        videoId: v.videoId,
+        title: v.title,
+        channelTitle: v.channelTitle,
+        channelId: v.channelId || '',
+        publishedAt: v.publishedAt || nowIso,
+        addedAt: nowIso,
+        thumbnailUrl: v.thumbnailUrl || `https://i.ytimg.com/vi/${v.videoId}/hqdefault.jpg`,
+        position: localPl.items.length,
+      });
+    }
+    localPl.items.forEach((item, idx) => {
+      item.position = idx;
+    });
+    saveUserLocalPlaylists(userId, localList);
+
+    const livePlaylists = await listMyPlaylists(token);
+    ytPlaylist = livePlaylists.find((p) => p.title === localPl.title);
+    if (!ytPlaylist) {
+      ytPlaylist = await createPlaylist(
+        token,
+        localPl.title,
+        localPl.description || '[QueueDay] Synced from Notification Bell backfill.',
+        localPl.privacyStatus || config.playlistPrivacy
+      );
+      createdYouTubePlaylist = true;
+    }
+  } else {
+    const cached = getUserCachedYouTubePlaylists(userId).find((p) => p.id === playlistId);
+    if (cached) {
+      ytPlaylist = {
+        id: cached.id,
+        title: cached.title,
+        description: cached.description,
+        itemCount: cached.itemCount ?? cached.items.length,
+        privacyStatus: cached.privacyStatus,
+        publishedAt: cached.publishedAt,
+        thumbnailUrl: cached.thumbnailUrl,
+        isDailyGenerated: cached.isDailyGenerated,
+        storageSource: 'youtube',
+      };
+    } else {
+      const livePlaylists = await listMyPlaylists(token);
+      ytPlaylist = livePlaylists.find((p) => p.id === playlistId);
+    }
+    if (!ytPlaylist) {
+      throw new Error('Selected YouTube playlist could not be found.');
+    }
+  }
+
+  const existingItems = createdYouTubePlaylist
+    ? []
+    : await listPlaylistItems(token, ytPlaylist.id);
+  const existingSet = new Set(existingItems.map((i) => i.videoId));
+  const toInsert = uniqueVideos.filter((v) => !existingSet.has(v.videoId));
+
+  let videosAdded = 0;
+  for (const v of toInsert) {
+    await insertVideoIntoPlaylist(token, ytPlaylist.id, v.videoId);
+    videosAdded += 1;
+  }
+
+  await refreshCachedYouTubePlaylistItems(userId, token, ytPlaylist);
+  patchMembershipAddVideos(
+    userId,
+    { id: ytPlaylist.id, title: ytPlaylist.title },
+    toInsert.map((v) => v.videoId)
+  );
+
+  const quotaAfter = getQuotaUsage(userId);
+  const apiUnitsUsed = Math.max(0, quotaAfter.estimatedUnitsUsed - quotaBefore);
+
+  return {
+    mode: 'youtube',
+    targetPlaylistId: ytPlaylist.id,
+    targetPlaylistTitle: ytPlaylist.title,
+    videosAdded,
+    duplicatesSkipped: uniqueVideos.length - videosAdded,
+    createdYouTubePlaylist,
+    apiUnitsUsed,
+    quotaUsage: quotaAfter,
+  };
+}
+
 
 

@@ -1,4 +1,6 @@
 import { AlertTriangle, X } from 'lucide-react';
+import type { ApiCostEstimate } from '../lib/apiCost';
+import type { QuotaUsageSummary } from '../types';
 
 interface ConfirmModalProps {
   isOpen: boolean;
@@ -9,6 +11,8 @@ interface ConfirmModalProps {
   cancelLabel?: string;
   isDestructive?: boolean;
   isBusy?: boolean;
+  apiCost?: ApiCostEstimate | null;
+  quotaUsage?: QuotaUsageSummary | null;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -22,10 +26,22 @@ export function ConfirmModal({
   cancelLabel = 'Cancel',
   isDestructive = true,
   isBusy = false,
+  apiCost = null,
+  quotaUsage = null,
   onConfirm,
   onCancel,
 }: ConfirmModalProps) {
   if (!isOpen) return null;
+
+  const remaining = quotaUsage
+    ? Math.max(0, quotaUsage.dailyLimit - quotaUsage.estimatedUnitsUsed)
+    : null;
+  const exceedsQuota =
+    Boolean(apiCost && remaining !== null && apiCost.estimatedUnits > 0 && apiCost.estimatedUnits > remaining);
+  const unitDisplay = apiCost
+    ? apiCost.unitLabel ||
+      `${apiCost.estimatedUnits.toLocaleString()} API unit${apiCost.estimatedUnits === 1 ? '' : 's'}`
+    : null;
 
   return (
     <div
@@ -65,8 +81,54 @@ export function ConfirmModal({
           </button>
         </div>
 
+        {apiCost && (
+          <div className="mt-4 rounded-xl border border-slate-200 bg-slate-900 p-3.5 text-white">
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-xs font-semibold uppercase tracking-wide text-slate-300">
+                YouTube API Cost
+              </span>
+              <span
+                className={`font-mono text-sm font-bold tabular-nums ${
+                  apiCost.estimatedUnits === 0 ? 'text-emerald-400' : 'text-amber-400'
+                }`}
+              >
+                {unitDisplay}
+              </span>
+            </div>
+            {apiCost.breakdown.length > 0 && (
+              <ul className="mt-2 space-y-1 border-t border-slate-800 pt-2 text-[11px] text-slate-300">
+                {apiCost.breakdown.map((row, idx) => (
+                  <li key={`${row.label}-${idx}`} className="flex items-center justify-between gap-2">
+                    <span className="truncate">{row.label}</span>
+                    <span className="shrink-0 font-mono text-slate-100 tabular-nums">
+                      {row.units}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {quotaUsage && apiCost.estimatedUnits > 0 && (
+              <div className="mt-2 flex items-center justify-between border-t border-slate-800 pt-2 text-[11px] text-slate-300">
+                <span>Remaining today ({quotaUsage.datePt} PT)</span>
+                <span
+                  className={`font-mono font-semibold tabular-nums ${
+                    exceedsQuota ? 'text-red-400' : 'text-emerald-400'
+                  }`}
+                >
+                  {remaining?.toLocaleString()} left
+                </span>
+              </div>
+            )}
+            {exceedsQuota && (
+              <p className="mt-2 rounded bg-red-950/90 px-2.5 py-1 text-[11px] text-red-200">
+                Warning: Estimated usage exceeds your remaining daily quota.
+              </p>
+            )}
+          </div>
+        )}
+
         {items.length > 0 && (
-          <div className="mt-4 max-h-48 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 p-3">
+          <div className="mt-4 max-h-40 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 p-3">
             <p className="mb-2 text-xs font-medium text-slate-500">
               Affected items ({items.length})
             </p>

@@ -64,6 +64,8 @@ service cloud.firestore {
         'bellChannels',
         'excludedChannelIds',
         'pinnedPlaylistIds',
+        'hiddenVideoIds',
+        'watchedVideoIds',
         'lastScheduledRunDate',
         'lastYouTubeSyncAt',
         'createdAt',
@@ -87,6 +89,8 @@ service cloud.firestore {
         'bellChannels',
         'excludedChannelIds',
         'pinnedPlaylistIds',
+        'hiddenVideoIds',
+        'watchedVideoIds',
         'lastScheduledRunDate',
         'lastYouTubeSyncAt',
         'createdAt',
@@ -110,7 +114,9 @@ service cloud.firestore {
       && isValidStringList(data.bellChannelIds, 500)
       && isValidMapList(data.bellChannels, 500)
       && isValidStringList(data.excludedChannelIds, 500)
-      && isValidStringList(data.pinnedPlaylistIds, 200)
+      && isValidStringList(data.pinnedPlaylistIds, 2000)
+      && isValidStringList(data.hiddenVideoIds, 1000)
+      && isValidStringList(data.watchedVideoIds, 1000)
       && data.lastScheduledRunDate is string && data.lastScheduledRunDate.size() <= 20
       && data.lastYouTubeSyncAt is string && data.lastYouTubeSyncAt.size() <= 40
       && data.createdAt is timestamp
@@ -158,8 +164,8 @@ service cloud.firestore {
       && data.thumbnailUrl is string && data.thumbnailUrl.size() <= 500
       && data.isDailyGenerated is bool
       && data.storageSource is string && data.storageSource.size() <= 20 && data.storageSource in ['local', 'youtube']
-      && data.itemCount is number && data.itemCount >= 0 && data.itemCount <= 5000
-      && isValidMapList(data.items, 500)
+      && data.itemCount is number && data.itemCount >= 0 && data.itemCount <= 50000
+      && isValidMapList(data.items, 2500)
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -198,6 +204,8 @@ service cloud.firestore {
           'bellChannels',
           'excludedChannelIds',
           'pinnedPlaylistIds',
+          'hiddenVideoIds',
+          'watchedVideoIds',
           'lastScheduledRunDate',
           'lastYouTubeSyncAt',
           'updatedAt'

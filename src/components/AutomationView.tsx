@@ -21,6 +21,10 @@ import {
   resolveChannelsApi,
   updateConfig,
 } from '../lib/api';
+import {
+  estimateFetchSubscriptionsCost,
+  type ApiCostEstimate,
+} from '../lib/apiCost';
 import type {
   AutomationConfig,
   ChannelFilterMode,
@@ -37,6 +41,7 @@ interface AutomationViewProps {
   quotaUsage: QuotaUsageSummary | null;
   previewPlaylistName: string;
   playlists: YouTubePlaylistSummary[];
+  onConfirmApiCost: (estimate: ApiCostEstimate) => Promise<boolean>;
   onConfigSaved: (
     config: AutomationConfig,
     previewName: string,
@@ -72,6 +77,7 @@ export function AutomationView({
   quotaUsage,
   previewPlaylistName,
   playlists,
+  onConfirmApiCost,
   onConfigSaved,
   onNotify,
 }: AutomationViewProps) {
@@ -146,6 +152,9 @@ export function AutomationView({
   }, [draft.bellChannels, subscriptions]);
 
   const loadSubscriptions = async (refresh = false) => {
+    const confirmed = await onConfirmApiCost(estimateFetchSubscriptionsCost());
+    if (!confirmed) return;
+
     setLoadingSubs(true);
     try {
       const res = await fetchSubscriptions(refresh);

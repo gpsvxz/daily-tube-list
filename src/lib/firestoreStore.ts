@@ -123,17 +123,44 @@ function sanitizeVideoItems(items: YouTubeVideoItem[]): Array<{
   thumbnailUrl: string;
   position: number;
 }> {
-  return (Array.isArray(items) ? items : []).slice(0, 500).map((item, idx) => ({
-    playlistItemId: String(item.playlistItemId || `item_${idx}`).slice(0, 128),
-    videoId: String(item.videoId || '').slice(0, 64),
-    title: String(item.title || 'Untitled Video').slice(0, 200),
-    channelTitle: String(item.channelTitle || 'YouTube').slice(0, 140),
-    channelId: String(item.channelId || '').slice(0, 128),
-    publishedAt: String(item.publishedAt || '').slice(0, 64),
-    addedAt: String(item.addedAt || '').slice(0, 64),
-    thumbnailUrl: String(item.thumbnailUrl || '').slice(0, 400),
-    position: typeof item.position === 'number' && Number.isFinite(item.position) ? item.position : idx,
-  }));
+  const sanitized: Array<{
+    playlistItemId: string;
+    videoId: string;
+    title: string;
+    channelTitle: string;
+    channelId: string;
+    publishedAt: string;
+    addedAt: string;
+    thumbnailUrl: string;
+    position: number;
+  }> = [];
+  let approxBytes = 0;
+  for (const [idx, item] of (Array.isArray(items) ? items : []).slice(0, 2500).entries()) {
+    const row = {
+      playlistItemId: String(item.playlistItemId || `item_${idx}`).slice(0, 128),
+      videoId: String(item.videoId || '').slice(0, 64),
+      title: String(item.title || 'Untitled Video').slice(0, 200),
+      channelTitle: String(item.channelTitle || 'YouTube').slice(0, 140),
+      channelId: String(item.channelId || '').slice(0, 128),
+      publishedAt: String(item.publishedAt || '').slice(0, 64),
+      addedAt: String(item.addedAt || '').slice(0, 64),
+      thumbnailUrl: String(item.thumbnailUrl || '').slice(0, 400),
+      position: typeof item.position === 'number' && Number.isFinite(item.position) ? item.position : idx,
+    };
+    approxBytes +=
+      row.playlistItemId.length +
+      row.videoId.length +
+      row.title.length +
+      row.channelTitle.length +
+      row.channelId.length +
+      row.publishedAt.length +
+      row.addedAt.length +
+      row.thumbnailUrl.length +
+      140;
+    if (approxBytes > 820_000) break;
+    sanitized.push(row);
+  }
+  return sanitized;
 }
 
 function buildConfigFields(config: AutomationConfig, lastYouTubeSyncAt: string | null) {
@@ -176,7 +203,13 @@ function buildConfigFields(config: AutomationConfig, lastYouTubeSyncAt: string |
       .slice(0, 500),
     pinnedPlaylistIds: (Array.isArray(config.pinnedPlaylistIds) ? config.pinnedPlaylistIds : [])
       .filter((id): id is string => typeof id === 'string' && id.length <= 128)
-      .slice(0, 200),
+      .slice(0, 2000),
+    hiddenVideoIds: (Array.isArray(config.hiddenVideoIds) ? config.hiddenVideoIds : [])
+      .filter((id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 64)
+      .slice(0, 1000),
+    watchedVideoIds: (Array.isArray(config.watchedVideoIds) ? config.watchedVideoIds : [])
+      .filter((id): id is string => typeof id === 'string' && id.length > 0 && id.length <= 64)
+      .slice(0, 1000),
     lastScheduledRunDate: String(config.lastScheduledRunDate || '').slice(0, 20),
     lastYouTubeSyncAt: String(lastYouTubeSyncAt || '').slice(0, 40),
   };
@@ -240,6 +273,12 @@ export async function loadUserStateFromFirestore(uid: string): Promise<{
     pinnedPlaylistIds: Array.isArray(raw.pinnedPlaylistIds)
       ? (raw.pinnedPlaylistIds as string[])
       : [],
+    hiddenVideoIds: Array.isArray(raw.hiddenVideoIds)
+      ? (raw.hiddenVideoIds as string[])
+      : [],
+    watchedVideoIds: Array.isArray(raw.watchedVideoIds)
+      ? (raw.watchedVideoIds as string[])
+      : [],
     lastScheduledRunDate:
       typeof raw.lastScheduledRunDate === 'string' && raw.lastScheduledRunDate
         ? raw.lastScheduledRunDate
@@ -252,7 +291,7 @@ export async function loadUserStateFromFirestore(uid: string): Promise<{
     const q = query(
       collection(db, 'users', uid, 'playlists'),
       where('ownerId', '==', uid),
-      limit(200)
+      limit(500)
     );
     playlistDocs = await getDocs(q);
   } catch (error) {
@@ -266,6 +305,10 @@ export async function loadUserStateFromFirestore(uid: string): Promise<{
       data.storageSource === 'youtube' || (!String(d.id).startsWith('loc_') && data.storageSource !== 'local')
         ? 'youtube'
         : 'local';
+    const itemCount =
+      typeof data.itemCount === 'number' && data.itemCount >= 0
+        ? data.itemCount
+        : rawItems.length;
     return {
       id: String(data.id || d.id),
       title: String(data.title || 'Untitled Playlist'),
@@ -277,6 +320,7 @@ export async function loadUserStateFromFirestore(uid: string): Promise<{
       thumbnailUrl: String(data.thumbnailUrl || ''),
       isDailyGenerated: Boolean(data.isDailyGenerated),
       storageSource,
+      itemCount,
       items: rawItems,
     };
   });
@@ -344,7 +388,7 @@ export async function saveFullStateToFirestore(
     const q = query(
       collection(db, 'users', uid, 'playlists'),
       where('ownerId', '==', uid),
-      limit(200)
+      limit(500)
     );
     existingDocs = await getDocs(q);
   } catch (error) {
@@ -361,7 +405,13 @@ export async function saveFullStateToFirestore(
     const plPath = `users/${uid}/playlists/${pl.id}`;
     const plRef = doc(db, 'users', uid, 'playlists', pl.id);
     const items = sanitizeVideoItems(pl.items || []);
-    const itemCount = Math.max(0, Math.min(5000, items.length));
+    const rawCount =
+      typeof pl.itemCount === 'number' && pl.itemCount >= 0
+        ? pl.itemCount
+        : Array.isArray(pl.items)
+        ? pl.items.length
+        : items.length;
+    const itemCount = Math.max(0, Math.min(50000, rawCount));
     const privacyStatus: PlaylistPrivacy = VALID_PRIVACY.has(pl.privacyStatus)
       ? pl.privacyStatus
       : 'private';
