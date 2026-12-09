@@ -19,6 +19,7 @@ import type {
   BellBackfillApplyResult,
   BellBackfillCandidateVideo,
   BellBackfillCheckPayload,
+  BellBackfillExcludedVideo,
   BellBackfillFilters,
   JobType,
   NotificationsPayload,
@@ -2750,15 +2751,32 @@ export async function checkPlaylistBellBackfill(
     }
   }
 
-  // Gather video IDs from other selected playlists to exclude
+  // Gather video IDs from other selected playlists to exclude (tracking playlist titles)
   const excludePlaylistIds = Array.isArray(filters.excludePlaylistIds)
     ? [...new Set(filters.excludePlaylistIds)].filter((id) => id && id !== playlistId)
     : [];
-  const otherPlaylistsSet = new Set<string>();
+  const playlistTitleMap = new Map<string, string>();
+  for (const lp of ensureLocalPlaylistsSeeded(userId)) {
+    playlistTitleMap.set(lp.id, lp.title);
+  }
+  for (const yp of getUserCachedYouTubePlaylists(userId)) {
+    if (!playlistTitleMap.has(yp.id)) {
+      playlistTitleMap.set(yp.id, yp.title);
+    }
+  }
+  const otherPlaylistsMap = new Map<string, string[]>();
   for (const epid of excludePlaylistIds) {
     try {
       const ids = await collectVideoIdsForPlaylistId(userId, token, epid);
-      for (const vid of ids) otherPlaylistsSet.add(vid);
+      const plTitle = playlistTitleMap.get(epid) || epid;
+      for (const vid of ids) {
+        const list = otherPlaylistsMap.get(vid);
+        if (list) {
+          if (!list.includes(plTitle)) list.push(plTitle);
+        } else {
+          otherPlaylistsMap.set(vid, [plTitle]);
+        }
+      }
     } catch {
       // Ignore unavailable playlist
     }
@@ -2819,6 +2837,7 @@ export async function checkPlaylistBellBackfill(
   let alreadyInPlaylistCount = 0;
   let excludedByWatchedCount = 0;
   let excludedByOtherPlaylistsCount = 0;
+  const excludedByOtherPlaylistsVideos: BellBackfillExcludedVideo[] = [];
   let excludedByHiddenCount = 0;
   let excludedByFiltersCount = 0;
 
@@ -2832,8 +2851,13 @@ export async function checkPlaylistBellBackfill(
       excludedByWatchedCount += 1;
       continue;
     }
-    if (otherPlaylistsSet.has(v.videoId)) {
+    const matchedPlaylistTitles = otherPlaylistsMap.get(v.videoId);
+    if (matchedPlaylistTitles) {
       excludedByOtherPlaylistsCount += 1;
+      excludedByOtherPlaylistsVideos.push({
+        ...v,
+        matchedPlaylistTitles,
+      });
       continue;
     }
     if (excludeHidden && hiddenSet.has(v.videoId)) {
@@ -2946,6 +2970,7 @@ export async function checkPlaylistBellBackfill(
     alreadyInPlaylistCount,
     excludedByWatchedCount,
     excludedByOtherPlaylistsCount,
+    excludedByOtherPlaylistsVideos,
     excludedByHiddenCount,
     excludedByFiltersCount,
     watchedPlaylistTitle,

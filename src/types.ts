@@ -231,6 +231,10 @@ export interface BellBackfillCandidateVideo {
   liveBroadcastContent?: string;
 }
 
+export interface BellBackfillExcludedVideo extends BellBackfillCandidateVideo {
+  matchedPlaylistTitles?: string[];
+}
+
 export interface BellBackfillCheckPayload {
   playlistId: string;
   playlistTitle: string;
@@ -244,6 +248,7 @@ export interface BellBackfillCheckPayload {
   alreadyInPlaylistCount: number;
   excludedByWatchedCount: number;
   excludedByOtherPlaylistsCount: number;
+  excludedByOtherPlaylistsVideos?: BellBackfillExcludedVideo[];
   excludedByHiddenCount: number;
   excludedByFiltersCount: number;
   watchedPlaylistTitle: string | null;

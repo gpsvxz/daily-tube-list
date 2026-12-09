@@ -15,6 +15,7 @@ import {
   Folder,
   HardDrive,
   Loader2,
+  Plus,
   Search,
   Square,
   UploadCloud,
@@ -33,6 +34,7 @@ import type {
   AutomationConfig,
   BellBackfillApplyResult,
   BellBackfillCheckPayload,
+  BellBackfillExcludedVideo,
   BellBackfillFilters,
   BellChannelFolder,
   QuotaUsageSummary,
@@ -118,6 +120,8 @@ export function BellBackfillModal({
   // Live result filtering & sorting (0 API)
   const [resultSearch, setResultSearch] = useState('');
   const [resultSort, setResultSort] = useState<ResultSortOption>('newest');
+  const [showOtherPlaylistExcluded, setShowOtherPlaylistExcluded] = useState(false);
+  const [otherPlaylistExcludedSearch, setOtherPlaylistExcludedSearch] = useState('');
 
   useEffect(() => {
     if (!isOpen) return;
@@ -299,6 +303,10 @@ export function BellBackfillModal({
       setCheckResult(res);
       setSelectedVideoIds(res.videosToInput.map((v) => v.videoId));
       setResultSearch('');
+      setOtherPlaylistExcludedSearch('');
+      setShowOtherPlaylistExcluded(
+        res.videosToInput.length === 0 && (res.excludedByOtherPlaylistsVideos?.length ?? 0) > 0
+      );
       setFiltersOpen(false);
       onQuotaUpdated(res.quotaUsage);
     } catch (err) {
@@ -431,6 +439,24 @@ export function BellBackfillModal({
     setSelectedVideoIds((prev) =>
       prev.includes(videoId) ? prev.filter((id) => id !== videoId) : [...prev, videoId]
     );
+  };
+
+  const handleIncludeOtherPlaylistVideo = (vid: BellBackfillExcludedVideo) => {
+    setCheckResult((prev) => {
+      if (!prev) return null;
+      const { matchedPlaylistTitles: _ignored, ...candidate } = vid;
+      const alreadyInList = prev.videosToInput.some((v) => v.videoId === vid.videoId);
+      const nextExcluded = (prev.excludedByOtherPlaylistsVideos || []).filter(
+        (v) => v.videoId !== vid.videoId
+      );
+      return {
+        ...prev,
+        excludedByOtherPlaylistsCount: Math.max(0, prev.excludedByOtherPlaylistsCount - 1),
+        excludedByOtherPlaylistsVideos: nextExcluded,
+        videosToInput: alreadyInList ? prev.videosToInput : [candidate, ...prev.videosToInput],
+      };
+    });
+    setSelectedVideoIds((prev) => (prev.includes(vid.videoId) ? prev : [vid.videoId, ...prev]));
   };
 
   const toggleExcludePlaylist = (pid: string) => {
@@ -1106,28 +1132,170 @@ export function BellBackfillModal({
                 checkResult.excludedByOtherPlaylistsCount > 0 ||
                 checkResult.excludedByHiddenCount > 0 ||
                 checkResult.excludedByFiltersCount > 0) && (
-                <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-700">
-                  <span className="font-semibold text-slate-800">Filtered out:</span>
-                  {checkResult.excludedByWatchedCount > 0 && (
-                    <span className="rounded bg-white px-2 py-0.5 font-mono text-[11px] ring-1 ring-slate-200">
-                      Watched: {checkResult.excludedByWatchedCount}
-                    </span>
-                  )}
-                  {checkResult.excludedByOtherPlaylistsCount > 0 && (
-                    <span className="rounded bg-white px-2 py-0.5 font-mono text-[11px] ring-1 ring-slate-200">
-                      In other playlists: {checkResult.excludedByOtherPlaylistsCount}
-                    </span>
-                  )}
-                  {checkResult.excludedByHiddenCount > 0 && (
-                    <span className="rounded bg-white px-2 py-0.5 font-mono text-[11px] ring-1 ring-slate-200">
-                      Hidden: {checkResult.excludedByHiddenCount}
-                    </span>
-                  )}
-                  {checkResult.excludedByFiltersCount > 0 && (
-                    <span className="rounded bg-white px-2 py-0.5 font-mono text-[11px] ring-1 ring-slate-200">
-                      Shorts/Live/Length/Keywords: {checkResult.excludedByFiltersCount}
-                    </span>
-                  )}
+                <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-700">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-semibold text-slate-800">Filtered out:</span>
+                    {checkResult.excludedByWatchedCount > 0 && (
+                      <span className="rounded bg-white px-2 py-0.5 font-mono text-[11px] ring-1 ring-slate-200">
+                        Watched: {checkResult.excludedByWatchedCount}
+                      </span>
+                    )}
+                    {checkResult.excludedByOtherPlaylistsCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowOtherPlaylistExcluded((v) => !v)}
+                        className={`inline-flex items-center gap-1.5 rounded px-2.5 py-0.5 font-mono text-[11px] font-medium ring-1 transition-colors ${
+                          showOtherPlaylistExcluded
+                            ? 'bg-slate-900 text-white ring-slate-900'
+                            : 'bg-white text-slate-800 ring-slate-300 hover:bg-slate-100'
+                        }`}
+                        title="Click to inspect videos filtered out because they are in other playlists"
+                      >
+                        <span>
+                          In other playlists: {checkResult.excludedByOtherPlaylistsCount}
+                        </span>
+                        {showOtherPlaylistExcluded ? (
+                          <ChevronUp className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    )}
+                    {checkResult.excludedByHiddenCount > 0 && (
+                      <span className="rounded bg-white px-2 py-0.5 font-mono text-[11px] ring-1 ring-slate-200">
+                        Hidden: {checkResult.excludedByHiddenCount}
+                      </span>
+                    )}
+                    {checkResult.excludedByFiltersCount > 0 && (
+                      <span className="rounded bg-white px-2 py-0.5 font-mono text-[11px] ring-1 ring-slate-200">
+                        Shorts/Live/Length/Keywords: {checkResult.excludedByFiltersCount}
+                      </span>
+                    )}
+                  </div>
+
+                  {showOtherPlaylistExcluded &&
+                    checkResult.excludedByOtherPlaylistsVideos &&
+                    checkResult.excludedByOtherPlaylistsVideos.length > 0 && (() => {
+                      const q = otherPlaylistExcludedSearch.trim().toLowerCase();
+                      const filteredExcluded = q
+                        ? checkResult.excludedByOtherPlaylistsVideos.filter(
+                            (v) =>
+                              v.title.toLowerCase().includes(q) ||
+                              v.channelTitle.toLowerCase().includes(q) ||
+                              (v.matchedPlaylistTitles || []).some((t) =>
+                                t.toLowerCase().includes(q)
+                              )
+                          )
+                        : checkResult.excludedByOtherPlaylistsVideos;
+
+                      return (
+                        <div className="overflow-hidden rounded-lg border border-slate-200 bg-white">
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-100/70 px-3 py-2">
+                            <span className="font-semibold text-slate-800">
+                              Videos already in other playlists ({filteredExcluded.length}
+                              {q ? ` / ${checkResult.excludedByOtherPlaylistsVideos.length}` : ''})
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="text"
+                                value={otherPlaylistExcludedSearch}
+                                onChange={(e) => setOtherPlaylistExcludedSearch(e.target.value)}
+                                placeholder="Search title, channel, playlist..."
+                                className="h-7 w-48 rounded border border-slate-300 bg-white px-2 text-[11px] text-slate-900 focus:border-red-600 focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setShowOtherPlaylistExcluded(false)}
+                                className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-50"
+                              >
+                                Hide
+                              </button>
+                            </div>
+                          </div>
+
+                          <ul className="max-h-64 divide-y divide-slate-100 overflow-y-auto">
+                            {filteredExcluded.map((vid) => {
+                              const pubStr = vid.publishedAt
+                                ? new Date(vid.publishedAt).toLocaleString()
+                                : '';
+                              return (
+                                <li
+                                  key={vid.videoId}
+                                  className="flex items-center justify-between gap-3 px-3 py-2 hover:bg-slate-50"
+                                >
+                                  <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                                    <div className="h-9 w-16 shrink-0 overflow-hidden rounded border border-slate-200 bg-slate-100">
+                                      {vid.thumbnailUrl ? (
+                                        <img
+                                          src={vid.thumbnailUrl}
+                                          alt={vid.title}
+                                          referrerPolicy="no-referrer"
+                                          className="h-full w-full object-cover"
+                                        />
+                                      ) : (
+                                        <div className="flex h-full w-full items-center justify-center text-slate-400">
+                                          <Film className="h-3.5 w-3.5" />
+                                        </div>
+                                      )}
+                                    </div>
+                                    <div className="min-w-0 flex-1">
+                                      <p className="truncate text-xs font-medium text-slate-900">
+                                        {vid.title}
+                                      </p>
+                                      <p className="truncate text-[11px] text-slate-500">
+                                        <span>{vid.channelTitle}</span>
+                                        {pubStr && (
+                                          <>
+                                            <span className="mx-1" aria-hidden="true">
+                                              ·
+                                            </span>
+                                            <span className="font-mono tabular-nums">{pubStr}</span>
+                                          </>
+                                        )}
+                                      </p>
+                                      {vid.matchedPlaylistTitles &&
+                                        vid.matchedPlaylistTitles.length > 0 && (
+                                          <div className="mt-1 flex flex-wrap gap-1">
+                                            {vid.matchedPlaylistTitles.map((plTitle) => (
+                                              <span
+                                                key={plTitle}
+                                                className="inline-block max-w-[200px] truncate rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-900"
+                                              >
+                                                In: {plTitle}
+                                              </span>
+                                            ))}
+                                          </div>
+                                        )}
+                                    </div>
+                                  </div>
+
+                                  <div className="flex shrink-0 items-center gap-1.5">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleIncludeOtherPlaylistVideo(vid)}
+                                      title="Include this video anyway (0 API)"
+                                      className="inline-flex h-7 items-center gap-1 rounded border border-emerald-200 bg-emerald-50 px-2 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100"
+                                    >
+                                      <Plus className="h-3 w-3" />
+                                      Include
+                                    </button>
+                                    <a
+                                      href={`https://www.youtube.com/watch?v=${encodeURIComponent(vid.videoId)}`}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="inline-flex h-7 items-center rounded border border-slate-200 bg-white px-2 text-[11px] text-slate-600 hover:bg-slate-100"
+                                      title="Open video on YouTube"
+                                    >
+                                      <ExternalLink className="h-3 w-3" />
+                                    </a>
+                                  </div>
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        </div>
+                      );
+                    })()}
                 </div>
               )}
 

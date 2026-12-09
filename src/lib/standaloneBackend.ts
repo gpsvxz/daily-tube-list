@@ -5,6 +5,7 @@ import type {
   BellBackfillApplyResult,
   BellBackfillCandidateVideo,
   BellBackfillCheckPayload,
+  BellBackfillExcludedVideo,
   BellBackfillFilters,
   DashboardPayload,
   DateFormatOption,
@@ -2251,11 +2252,28 @@ export const standaloneBackend = {
     const excludePlaylistIds = Array.isArray(filters.excludePlaylistIds)
       ? [...new Set(filters.excludePlaylistIds)].filter((id) => id && id !== playlistId)
       : [];
-    const otherPlaylistsSet = new Set<string>();
+    const playlistTitleMap = new Map<string, string>();
+    for (const lp of state.localPlaylists) {
+      playlistTitleMap.set(lp.id, lp.title);
+    }
+    for (const yp of state.cachedYouTubePlaylists) {
+      if (!playlistTitleMap.has(yp.id)) {
+        playlistTitleMap.set(yp.id, yp.title);
+      }
+    }
+    const otherPlaylistsMap = new Map<string, string[]>();
     for (const epid of excludePlaylistIds) {
       try {
         const ids = await collectIdsForPlaylist(epid);
-        for (const vid of ids) otherPlaylistsSet.add(vid);
+        const plTitle = playlistTitleMap.get(epid) || epid;
+        for (const vid of ids) {
+          const list = otherPlaylistsMap.get(vid);
+          if (list) {
+            if (!list.includes(plTitle)) list.push(plTitle);
+          } else {
+            otherPlaylistsMap.set(vid, [plTitle]);
+          }
+        }
       } catch {
         // ignore unavailable playlist
       }
@@ -2350,6 +2368,7 @@ export const standaloneBackend = {
     let alreadyInPlaylistCount = 0;
     let excludedByWatchedCount = 0;
     let excludedByOtherPlaylistsCount = 0;
+    const excludedByOtherPlaylistsVideos: BellBackfillExcludedVideo[] = [];
     let excludedByHiddenCount = 0;
     let excludedByFiltersCount = 0;
 
@@ -2363,8 +2382,13 @@ export const standaloneBackend = {
         excludedByWatchedCount += 1;
         continue;
       }
-      if (otherPlaylistsSet.has(v.videoId)) {
+      const matchedPlaylistTitles = otherPlaylistsMap.get(v.videoId);
+      if (matchedPlaylistTitles) {
         excludedByOtherPlaylistsCount += 1;
+        excludedByOtherPlaylistsVideos.push({
+          ...v,
+          matchedPlaylistTitles,
+        });
         continue;
       }
       if (excludeHidden && hiddenSet.has(v.videoId)) {
@@ -2475,6 +2499,7 @@ export const standaloneBackend = {
       alreadyInPlaylistCount,
       excludedByWatchedCount,
       excludedByOtherPlaylistsCount,
+      excludedByOtherPlaylistsVideos,
       excludedByHiddenCount,
       excludedByFiltersCount,
       watchedPlaylistTitle,
